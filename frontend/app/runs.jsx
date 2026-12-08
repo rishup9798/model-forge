@@ -7,7 +7,8 @@ import { call, fmt } from "./apiclient";
 // same fingerprint (same cleaning, preprocessing, target, split and folds).
 const TRAINED = ["train", "tune"]; // runs with trained models (not estimates / explanations / curves)
 
-export default function RunHistory({ dsId, metrics, refreshKey, onOpen }) {
+// busy: the page is following a run, so no other one can be opened.
+export default function RunHistory({ dsId, metrics, refreshKey, busy, onOpen }) {
   const [runs, setRuns] = useState([]);
   const [picked, setPicked] = useState([]);
   const [results, setResults] = useState({});
@@ -58,7 +59,8 @@ export default function RunHistory({ dsId, metrics, refreshKey, onOpen }) {
                  onChange={() => toggle(r.run_id)} />{" "}
           {new Date(r.created * 1000).toLocaleString()} · {r.kind === "tune" ? "search + " : ""}{r.state} · {r.models.filter((m) => !m.baseline).map((m) => m.label).join(", ") || "—"}
           {" "}· {r.size_mb} MB · <span className="note">fingerprint {r.fingerprint || "—"}</span>{" "}
-          {onOpen && <button className="ghost" type="button" disabled={r.state !== "done"} onClick={() => onOpen(r)}>Open</button>}{" "}
+          {onOpen && <button className="ghost" type="button" disabled={busy || (r.state !== "done" && (["queued", "running"].includes(r.state) || !r.models.length))}
+                             onClick={() => onOpen(r)}>Open</button>}{" "}
           <button className="ghost" type="button" onClick={() => discard(r.run_id)} disabled={["queued", "running"].includes(r.state)}>Discard</button>
         </label>
       ))}

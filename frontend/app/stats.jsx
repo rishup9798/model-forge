@@ -6,6 +6,7 @@
 // automated decision the researcher must confirm; saved results feed the hypothesis
 // decision table and the PDF report.
 import { useEffect, useState } from "react";
+import { task as showTask } from "./activity.js";
 import { call, fmt, fmtP, pText } from "./apiclient";
 import { ScatterPlot } from "./chartkit";
 
@@ -232,8 +233,11 @@ export default function Statistics({ data, onCleaned }) {
     for (const c of p.reverse) ops.push({ op: "reverse_score", column: c, low: lo, high: hi });
     if (comp.name.trim()) ops.push({ op: "composite", columns: p.items, to: comp.name.trim(), method: comp.method });
     if (!ops.length) { setErr("Choose items to reverse and/or name the composite score."); return; }
-    try { onCleaned(await call("/api/clean", { id: data.id, ops, filename: data.filename })); setP((x) => ({ ...x, reverse: [] })); }
-    catch (e) { setErr(e.message); }
+    setBusy("scale");
+    try {
+      onCleaned(await showTask({ title: "Updating your data…" }, () => call("/api/clean", { id: data.id, ops, filename: data.filename })));
+      setP((x) => ({ ...x, reverse: [] }));
+    } catch (e) { setErr(e.message); } finally { setBusy(false); }
   }
 
   const form = {
@@ -292,7 +296,7 @@ export default function Statistics({ data, onCleaned }) {
             <input value={comp.name} placeholder="e.g. wellbeing" onChange={(e) => setComp({ ...comp, name: e.target.value })} /></label>
           <label className="pp-field" style={{ maxWidth: 130 }}><span>Combine by</span><select value={comp.method} onChange={(e) => setComp({ ...comp, method: e.target.value })}>
             <option value="mean">mean of answered items</option><option value="sum">sum (all items answered)</option></select></label>
-          <button className="ghost" type="button" onClick={makeComposite}>Apply reverse scoring / composite</button>
+          <button className="ghost" type="button" disabled={!!busy} onClick={makeComposite}>{busy === "scale" ? "Applying…" : "Apply reverse scoring / composite"}</button>
         </div>
       </div>
     </>,
@@ -313,7 +317,7 @@ export default function Statistics({ data, onCleaned }) {
             <input type="number" step="0.01" min="0.001" max="0.2" value={alpha} onChange={(e) => setAlpha(e.target.value)} /></label>
         </div>
         {form}
-        <button className="primary" style={{ marginTop: 10 }} disabled={busy} onClick={run}>{busy ? "Running…" : "Run analysis"}</button>
+        <button className="primary" style={{ marginTop: 10 }} disabled={!!busy} onClick={run}>{busy === true ? "Running…" : "Run analysis"}</button>
       </div>
       {err && <div className="error">{err}</div>}
 

@@ -65,7 +65,11 @@ def scorers(task, n_classes, pos_label, has_proba, target_has_zero, has_scores=T
 
 
 def score(name, scorer, est, X, y):
-    v = (get_scorer(scorer) if isinstance(scorer, str) else scorer)(est, X, y)
+    return metric_value(name, (get_scorer(scorer) if isinstance(scorer, str) else scorer)(est, X, y))
+
+
+def metric_value(name, v):
+    """A scorer's answer -> the value shown: losses positive, None when it can't be computed."""
     v = -v if name in _NEGATED else v
     return float(v) if v is not None and np.isfinite(v) else None
 

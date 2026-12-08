@@ -175,15 +175,20 @@ def leaders(results, k=LEADERS_K):
     return [key for _, key in sorted(ranked)[:k]]
 
 
-def _cv_trial(ctx, key, row, f, folds, splits, kwargs, fit, sc_primary, primary, share, check):
+def _cv_trial(ctx, key, row, f, folds, splits, kwargs, fit, sc_primary, primary, share, check, live=None, progress=None):
     pipe = build_pipeline(ctx, key, row, f, folds, kwargs)
     X, y, groups = ctx["X_tr"], ctx["y_tr"], ctx.get("groups_tr")
     vals = []
-    for tr, va in splits:
+    for k, (tr, va) in enumerate(splits):
         check()
+        if live:
+            live.start(f"fold {k + 1}", {**progress, "fold": k + 1, "folds": folds},
+                       f"trial {progress['trial']} of {progress['trials']}, fold {k + 1} of {folds}")
         fitted, _ = fit_fold(pipe, row, fit, X.iloc[tr], y[tr], share, ctx["seed"], ctx["task"],
-                             lambda *a: None, check, np.arange(len(ctx["classes"] or [])) if ctx["classes"] else None,
+                             live or (lambda *a: None), check, np.arange(len(ctx["classes"] or [])) if ctx["classes"] else None,
                              None if groups is None else groups[tr])
+        if live:
+            live.flush()
         vals.append(score(primary, sc_primary, fitted, X.iloc[va], y[va]))
     vals = [v for v in vals if v is not None]
     return (float(np.mean(vals)) if vals else None), (float(np.std(vals, ddof=1)) if len(vals) > 1 else None)
@@ -195,6 +200,7 @@ def tune(job, ds_id, settings):
     into results.json at the end."""
     ctx = train.load_context(ds_id)
     f = train.facts(ctx)
+    train._data_ready(job, f)
     rows = models.table(ctx["task"])
     folds, primary = settings["folds"], settings["primary_metric"]
     higher = METRICS[primary][1]
@@ -202,16 +208,20 @@ def tune(job, ds_id, settings):
     pos = ctx["classes"].index(settings["positive_class"]) if settings.get("positive_class") else None
     log = {"method": settings["method"], "primary_metric": primary, "models": {}}
     best_params = {}
+    board = train._Board(job, f"{METRICS[primary][0]} per trial", rows, settings["models"])
     for i, key in enumerate(settings["models"]):
         row, sp = rows[key], settings["spaces"][key]
         base_user = dict((settings.get("params") or {}).get(key) or {})
         cands = candidates(sp, settings["method"], settings["n_trials"], ctx["seed"], settings["grids"].get(key))
         trials, best = [], None
         log["models"][key] = {"label": row["label"], "space": sp, "trials": trials, "best": None}
+        search_t0 = time.time()
+        board.update(i, state="running", total=len(cands), started=search_t0)
         for t, cand in enumerate(cands):
             job.check()
-            job.progress(step="search", model=row["label"], model_index=i + 1, models=len(settings["models"]),
-                         trial=t + 1, trials=len(cands))
+            progress = {"step": "search", "key": key, "model": row["label"], "model_index": i + 1,
+                        "models": len(settings["models"]), "trial": t + 1, "trials": len(cands), "since": time.time()}
+            job.progress(**progress)
             user = {**base_user, **cand}
             t0 = time.time()
             try:
@@ -223,20 +233,28 @@ def tune(job, ds_id, settings):
                 if metric is None:
                     raise ValueError(f"{METRICS[primary][0]} can't be computed for this model")
                 mean, sd = _cv_trial(ctx, key, row, f, folds, splits, kwargs, fit, sc[metric], metric,
-                                     settings.get("validation_share", train.VALIDATION_SHARE), job.check)
+                                     settings.get("validation_share", train.VALIDATION_SHARE), job.check,
+                                     train._Live(job, key, each=0), progress)
                 trial = {"params": {k: record[k] for k in cand}, "cv_mean": mean, "cv_sd": sd,
                          "seconds": round(time.time() - t0, 3)}
+                got = train._scored(metric, mean) or "no score"
             except jobs.Stopped:
                 raise
             except Exception as exc:  # noqa: BLE001 -- one bad combination must not end the search
                 trial = {"params": cand, "error": f"{type(exc).__name__}: {exc}", "seconds": round(time.time() - t0, 3)}
+                got = f"failed: {train._error_text(trial['error'])}"
+            job.log(f"{row['label']}, trial {t + 1} of {len(cands)}: {got} ({jobs.dur(trial['seconds'])})")
             trials.append(trial)
             m = trial.get("cv_mean")
+            board.update(i, m, done=t + 1)
             if m is not None and (best is None or (m > best["cv_mean"] if higher else m < best["cv_mean"])):
                 best = trial
             log["models"][key]["best"] = best
             store.write_json(job.dir / "tuning.json", log)
         best_params[key] = {**base_user, **(best["params"] if best else {})}
+        board.update(i, state="done" if best else "failed", seconds=round(time.time() - search_t0, 1),
+                     result="best " + (train._scored(primary, best["cv_mean"])) if best else "no trial gave a score")
+    job.log("Search done: training each model with its best settings")
     final = {**settings, "params": best_params}
     train.run(job, ds_id, final)
     res = store.read_json(job.dir / "results.json") or {}
@@ -296,4 +314,6 @@ if __name__ == "__main__":
     assert abs(res["models"]["knn"]["cv"]["accuracy"]["mean"] - best["cv_mean"]) < 1e-9
     assert "test" in res["models"]["knn"] and res["best"] in ("knn", "logistic_regression")
     assert leaders(res, 1) == [res["best"]]
+    lines = [x["text"] for x in jobs.read_log(ds, run)]
+    assert any(x.startswith(f"{rows['knn']['label']}, trial 6 of 6: Accuracy 0.") for x in lines), lines
     print("tuning self-check passed")

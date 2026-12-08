@@ -1,8 +1,17 @@
 // Shared fetch helpers. Every data route needs the session token (the backend's
 // owner guard), so nothing calls fetch directly: JSON goes through call(), files
 // through download(), images through blobUrl(), the chat stream through stream().
+// Each request is reported to activity.js, which is what shows the user a wait.
+import { task } from "./activity.js"; // with the extension: activity.check.mjs runs this file in Node
+
 export const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 export const TOKEN_KEY = "modelforge_token";
+
+// Work the page does on its own (run status, AI plan and picks): no bar. The chat has its
+// own indicator. Deleting a run uses a path from this list, but the user clicked that.
+const QUIET = new Set(["/api/run", "/api/run/results", "/api/run/epochs", "/api/run/tuning",
+                       "/api/train/space", "/api/train/suggest", "/api/plan"]);
+const isQuiet = (path, method) => method !== "DELETE" && QUIET.has(path.split("?")[0]);
 
 export function authHeaders(extra = {}) {
   const token = typeof window !== "undefined" ? localStorage.getItem(TOKEN_KEY) : null;
@@ -26,23 +35,39 @@ async function fail(res) {
   return new Error(detail || `Error ${res.status}`);
 }
 
-export async function call(path, body, method) {
+// signal (optional): an AbortSignal; a stopped call throws an AbortError.
+export async function call(path, body, method, signal) {
   let init = {};
   if (body instanceof FormData) init = { method: method || "POST", body };
   else if (body !== undefined) init = { method: method || "POST", headers: { "Content-Type": "application/json" },
                                         body: JSON.stringify(body) };
   else if (method) init = { method };
-  const res = await send(path, init);
-  if (!res.ok) throw await fail(res);
-  try { return await res.json(); } catch { return null; }
+  const work = async () => {
+    const res = await send(path, { ...init, signal });
+    if (!res.ok) throw await fail(res);
+    try { return await res.json(); } catch (e) { if (e.name === "AbortError") throw e; return null; }
+  };
+  return isQuiet(path, method) ? work() : task({}, work);
 }
 
 // Save a backend file (PDF, CSV, joblib ...) under the name the server gives, else `fallback`.
-export async function download(path, fallback, body) {
-  const res = await send(path, body instanceof FormData ? { method: "POST", body } : {});
-  if (!res.ok) throw await fail(res);
-  const name = /filename="?([^";]+)"?/.exec(res.headers.get("content-disposition") || "")?.[1] || fallback;
-  saveBlob(await res.blob(), name);
+// A second click while the same file is still being prepared waits for the first one.
+const downloading = new Map();
+export function download(path, fallback, body) {
+  const upload = body instanceof FormData;
+  if (!upload && downloading.has(path)) return downloading.get(path);
+  const job = task({ title: `Preparing ${fallback}…` }, async () => {
+    const res = await send(path, upload ? { method: "POST", body } : {});
+    if (!res.ok) throw await fail(res);
+    const name = /filename="?([^";]+)"?/.exec(res.headers.get("content-disposition") || "")?.[1] || fallback;
+    saveBlob(await res.blob(), name);
+  });
+  if (!upload) {
+    const done = () => downloading.delete(path);
+    downloading.set(path, job);
+    job.then(done, done);
+  }
+  return job;
 }
 
 export function saveBlob(blob, name) {
@@ -52,10 +77,12 @@ export function saveBlob(blob, name) {
 }
 
 // An image from an authenticated route, as an object URL for <img src>.
-export async function blobUrl(path) {
-  const res = await send(path);
-  if (!res.ok) throw await fail(res);
-  return URL.createObjectURL(await res.blob());
+export function blobUrl(path) {
+  return task({}, async () => {
+    const res = await send(path);
+    if (!res.ok) throw await fail(res);
+    return URL.createObjectURL(await res.blob());
+  });
 }
 
 // A streamed response (the chat): the raw Response, after the status check.

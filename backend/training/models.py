@@ -151,9 +151,14 @@ def _tiny(clf):
     return X, (np.arange(30) % 2 if clf else X[:, 0])
 
 
-def _tiny_fit(make, clf):
+# One boosting round shows that CatBoost works. Its default 1,000 rounds took 26 s on the GPU for these
+# 30 rows, at the first Train page after every restart. Only for this check: real training keeps the default.
+_TRIAL = {"catboost": {"iterations": 1}}
+
+
+def _tiny_fit(make, clf, **params):
     try:
-        make(0).fit(*_tiny(clf))
+        make(0).set_params(**params).fit(*_tiny(clf))
         return True
     except Exception:  # noqa: BLE001 -- a broken optional install just hides its row
         return False
@@ -235,7 +240,7 @@ def _optional(task):
             params=_CAT, epochs="catboost", resolve=lru_cache(cat_defaults), device="gpu" if cat_gpu else "cpu")
     except ImportError:
         pass
-    return {k: r for k, r in rows.items() if _tiny_fit(r["make"], clf)}
+    return {k: r for k, r in rows.items() if _tiny_fit(r["make"], clf, **_TRIAL.get(k, {}))}
 
 
 # What each model is, in plain words -- rendered as-is by the UI (single source).
@@ -456,6 +461,10 @@ def suggest(task, facts, rows):
 
 
 if __name__ == "__main__":
+    rows = table("classification")
+    assert _TRIAL == {"catboost": {"iterations": 1}}
+    assert "iterations" not in rows["catboost"]["make"](0).get_params()   # real training keeps CatBoost's own default
+    assert not _tiny_fit(rows["catboost"]["make"], True, iterations=-1)   # the check still catches a model that can't train
     import warnings
     from scipy.sparse import csr_matrix, hstack, random as sprand
 

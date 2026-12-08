@@ -1,4 +1,5 @@
 import "./globals.css";
+import ActivityBar from "./activitybar";
 
 export const viewport = {
   width: "device-width",
@@ -22,7 +23,10 @@ export default function RootLayout({ children }) {
           rel="stylesheet"
         />
       </head>
-      <body>{children}</body>
+      <body>
+        {children}
+        <ActivityBar />
+      </body>
     </html>
   );
 }

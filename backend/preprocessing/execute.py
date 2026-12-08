@@ -159,6 +159,23 @@ def _outliers(op, col, fr, st, intlike):
     return fr, st
 
 
+# A column of codes or names repeats few distinct texts over many rows (SynTabFall: 5,600 in 477,000 rows),
+# and reading text is most of the preparation time. So each distinct text is read once; same numbers.
+def _fit_tfidf(vec, s):
+    codes, distinct = pd.factorize(s)
+    vec.fit(distinct)
+    count = vec.transform(distinct)
+    count.data[:] = 1
+    df = np.bincount(codes) @ count + float(vec.smooth_idf)      # rows per term, as TfidfTransformer.fit counts them
+    vec._tfidf.idf_ = np.log(np.full_like(df, len(s) + int(vec.smooth_idf)) / df) + 1.0
+    return vec
+
+
+def _tfidf(vec, s):
+    codes, distinct = pd.factorize(s)
+    return vec.transform(distinct)[codes]
+
+
 def _text(col, fr, st):
     """Keep the raw text; fit word 1-2 + letter 3-5 TF-IDF on TRAIN. Best of the
     options measured on SMS spam (10-fold CV, docs/backlog.md) -- the squashed
@@ -168,8 +185,8 @@ def _text(col, fr, st):
     if st is None:
         from sklearn.feature_extraction.text import TfidfVectorizer
         try:
-            st = [TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True).fit(s),
-                  TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True).fit(s)]
+            st = [_fit_tfidf(TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True), s),
+                  _fit_tfidf(TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True), s)]
         except ValueError:
             raise ValueError(f"'{col}' has no text to encode (all blank).") from None
     fr[col] = s
@@ -496,7 +513,8 @@ def to_matrix(fitted, frame):
                          "(onehot, ordinal or text) for them on the Preprocessing tab.")
     blocks = [csr_matrix(rest.astype("float64").to_numpy())]
     for c, vecs in text.items():
-        blocks += [v.transform(frame[c].fillna("").astype(str)) for v in vecs]
+        s = frame[c].fillna("").astype(str)
+        blocks += [_tfidf(v, s) for v in vecs]
     return hstack(blocks).tocsr()
 
 
@@ -527,6 +545,16 @@ def _label(name, op, ncols, st=None):
 
 
 if __name__ == "__main__":
+    # text: every distinct value is read once, with exactly scikit-learn's numbers
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    texts = pd.Series(["F432", "S022 fall", "F432", "", "Y579, fall fall", "S022 fall", "F432"] * 3, index=range(5, 26))
+    for opts in ({"ngram_range": (1, 2)}, {"analyzer": "char_wb", "ngram_range": (3, 5)}):
+        ours, plain = _fit_tfidf(TfidfVectorizer(sublinear_tf=True, **opts), texts), TfidfVectorizer(sublinear_tf=True, **opts).fit(texts)
+        assert list(ours.vocabulary_.items()) == list(plain.vocabulary_.items()) and np.array_equal(ours.idf_, plain.idf_)
+        new = pd.Series(["S022 fall", "unseen", "", "F432", "S022 fall"])
+        a, b = _tfidf(ours, new), plain.transform(new)
+        assert a.shape == b.shape and all(np.array_equal(getattr(a, k), getattr(b, k)) for k in ("indptr", "indices", "data"))
+
     df = pd.DataFrame({
         "age": [20, 30, None, 40, 50, 25, 35, 45, 55, 60],   # integer with a gap
         "bmi": [22.1, 30.4, 18.0, 27.7, 41.2, 19.9, 25.5, 33.1, 28.0, 24.2],

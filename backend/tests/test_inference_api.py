@@ -50,6 +50,7 @@ jobs.wait(run)
 assert T.run_status(ds, run)["state"] == "done"
 curves = T.run_epochs(ds, run, "lightgbm")
 assert set(curves["fits"]) == {"fold 1", "fold 2", "fold 3", "final"} and curves["metric"], curves.keys()
+assert T.run_epochs(ds, run, "baseline") == {}                        # on the board, has no curve
 expect(404, lambda: T.run_epochs(ds, run, "../../settings"))          # not a model of this run
 summary = T.runs_summary(ds)
 assert summary[0]["run_id"] == run and {m["key"] for m in summary[0]["models"]} == {"baseline", "logistic_regression", "lightgbm"}

@@ -5,6 +5,7 @@ upload loses nothing. Layout under ROOT:
   <dataset_id>/meta.json          {"filename", "title", "owner", "kind", "created", "clean_ops": [...]}
   <dataset_id>/prep.joblib        {"csv", "fitted"} from the last preprocessing run
   <dataset_id>/runs/<run_id>/     one folder per training run (jobs.py)
+  <dataset_id>/cache/             saved results that can be computed again (load_cached); safe to delete
 
 pickle/joblib keep pandas dtypes exactly, but can run code when loaded -- so this
 module only loads files it wrote, and every id is validated before it becomes a
@@ -12,9 +13,11 @@ path. Every dataset has an owner (a user id); only the owner reaches it (api/aut
 guard). The owner can delete it, and DATA_RETENTION_DAYS removes stale ones (plan §24).
 """
 
+import hashlib
 import json
 import re
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -23,13 +26,18 @@ from pathlib import Path
 
 import joblib
 import pandas as pd
+from fastapi.encoders import jsonable_encoder
 
-from core import config
+from core import config, logs
 
 ROOT = Path(config.DATA_DIR)
 CACHE_CAP = config.STORE_CAP  # frames kept in memory; disk is the source of truth (STORE_CAP in backend/.env)
 _ID = re.compile(r"[0-9a-f]{12}")
 _cache = OrderedDict()
+_stamps = {}  # dataset id -> the version of frame.pkl that the table in _cache came from
+_frames = threading.Lock()  # _cache and _stamps change together
+_saving = threading.Lock()  # ponytail: one table save at a time for all datasets; one lock each if saves ever queue up
+log = logs.get("store")
 _lock = threading.Lock()  # meta.json read-modify-write from concurrent requests
 
 
@@ -83,11 +91,87 @@ def read_json(path):
         return None
 
 
-def _remember(ds_id, df):
-    _cache[ds_id] = df
-    _cache.move_to_end(ds_id)
-    while len(_cache) > CACHE_CAP:
-        _cache.popitem(last=False)
+def _file_stamp(path):
+    """A file's version: changes whenever it is replaced. None when it can't be read."""
+    try:
+        s = path.stat()
+    except OSError:
+        return None
+    return f"{s.st_mtime_ns}-{s.st_size}"
+
+
+def _remember(ds_id, df, stamp):
+    with _frames:
+        _cache[ds_id] = df
+        _cache.move_to_end(ds_id)
+        _stamps[ds_id] = stamp
+        while len(_cache) > CACHE_CAP:
+            _stamps.pop(_cache.popitem(last=False)[0], None)
+
+
+def frame_stamp(ds_id, df):
+    """The version of the saved table -- only when `df` is the table held in memory for
+    this dataset and the file has not changed since. None = don't save or reuse results."""
+    try:
+        path = _dir(ds_id) / "frame.pkl"
+    except KeyError:
+        return None
+    with _frames:
+        stamp = _stamps.get(ds_id) if df is not None and _cache.get(ds_id) is df else None
+    return stamp if stamp and stamp == _file_stamp(path) else None
+
+
+def prep_stamp(ds_id):
+    """The version of the saved preprocessing, None when there is none."""
+    try:
+        return _file_stamp(_dir(ds_id) / "prep.joblib")
+    except KeyError:
+        return None
+
+
+def code_stamp(*parts):
+    """Changes when the .py files in these backend folders / files, Python or an installed
+    package change. Call it at import: it then describes the code that is running.
+    If something can't be read (a file locked by another program), the value is new each
+    time: the app still starts, and results saved by another run are not reused."""
+    root = Path(__file__).parent.parent
+    h = hashlib.sha256(sys.version.encode())
+    try:
+        for f in sorted(f for p in parts for f in ([root / p] if p.endswith(".py") else (root / p).rglob("*.py"))):
+            h.update(f.relative_to(root).as_posix().encode() + f.read_bytes())
+        # folder names carry the version: pandas-3.0.1.dist-info
+        for name in sorted(d.name for p in sys.path if Path(p).is_dir() for d in Path(p).glob("*.dist-info")):
+            h.update(name.encode())
+    except OSError as exc:
+        log.warning("saved analyses are not reused until the next restart: %r", exc)
+        return _new_id()
+    return h.hexdigest()[:12]
+
+
+def load_cached(ds_id, name, key):
+    """A result saved under exactly this key, else None. Never raises: the caller computes."""
+    if key is None:
+        return None
+    try:
+        saved = read_json(_dir(ds_id) / "cache" / f"{name}.json")
+        return saved["value"] if saved and saved["key"] == key else None
+    except Exception as exc:  # noqa: BLE001 -- a damaged copy must never break a page
+        log.warning("saved %s of %s can't be read, computing it: %r", name, ds_id, exc)
+        return None
+
+
+def save_cached(ds_id, name, key, value):
+    """Keep a result for load_cached. Encoded like FastAPI encodes an answer, so a reused
+    result gives the same answer (write_json alone writes dates differently). Never raises."""
+    if key is None:
+        return
+    try:
+        value = jsonable_encoder(value)
+        path = _dir(ds_id) / "cache" / f"{name}.json"
+        path.parent.mkdir(exist_ok=True)   # no parents: a project deleted meanwhile stays deleted
+        write_json(path, {"key": key, "value": value})
+    except Exception as exc:  # noqa: BLE001 -- not saved = computed again next time
+        log.warning("%s of %s not saved: %r", name, ds_id, exc)
 
 
 def create(df, filename, owner=None, title=None, kind="dataset"):
@@ -129,7 +213,9 @@ def datasets(owner):
 
 
 def _touched(path):
-    return max((f.stat().st_mtime for f in path.rglob("*") if f.is_file()), default=path.stat().st_mtime)
+    # cache/ is written when a project is only opened, which is not a change
+    return max((f.stat().st_mtime for f in path.rglob("*") if f.parent != path / "cache" and f.is_file()),
+               default=path.stat().st_mtime)
 
 
 def update_meta(ds_id, **fields):
@@ -152,7 +238,9 @@ def rename(ds_id, title):
 def delete_dataset(ds_id):
     """Remove a dataset and everything made from it (runs, models, results)."""
     path = _dir(ds_id)
-    _cache.pop(ds_id, None)
+    with _frames:
+        _cache.pop(ds_id, None)
+        _stamps.pop(ds_id, None)
     shutil.rmtree(path, ignore_errors=True)
 
 
@@ -190,9 +278,11 @@ def reset_frame(ds_id):
 def save_frame(ds_id, df):
     path = _dir(ds_id) / "frame.pkl"
     tmp = path.with_suffix(".pkl.tmp")
-    df.to_pickle(tmp)
-    tmp.replace(path)
-    _remember(ds_id, df)
+    with _saving:   # two saves share the temp file: without this, one could get the other's version
+        df.to_pickle(tmp)
+        stamp = _file_stamp(tmp)   # before the rename, which keeps date and size
+        _retry(lambda: tmp.replace(path))
+        _remember(ds_id, df, stamp)
     with _lock:   # the project list shows the shape without loading every table
         m = meta(ds_id)
         if m is not None:
@@ -212,8 +302,9 @@ def load_frame(ds_id):
         return _cache[ds_id]
     if not path.exists():
         return None
+    stamp = _file_stamp(path)   # before reading: a save meanwhile makes it outdated, never wrong
     df = pd.read_pickle(path)
-    _remember(ds_id, df)
+    _remember(ds_id, df, stamp)
     return df
 
 
@@ -239,7 +330,7 @@ def save_prep(ds_id, csv, fitted):
     path = _dir(ds_id) / "prep.joblib"
     tmp = path.with_suffix(".joblib.tmp")
     joblib.dump({"csv": csv, "fitted": fitted}, tmp)
-    tmp.replace(path)
+    _retry(lambda: tmp.replace(path))
 
 
 def load_prep(ds_id):
@@ -324,7 +415,7 @@ def delete_analysis(ds_id, kind, a_id):
 
 def size_mb(path):
     path = Path(path)
-    files = [path] if path.is_file() else [p for p in path.rglob("*") if p.is_file()] if path.exists() else []
+    files = [path] if path.is_file() else [p for p in path.rglob("*") if p.suffix != ".tmp" and p.is_file()] if path.exists() else []
     return round(sum(p.stat().st_size for p in files) / 1e6, 3)
 
 
@@ -408,4 +499,52 @@ if __name__ == "__main__":
             raise AssertionError("bad name accepted")
         except KeyError:
             pass
+    # saved results are valid only for the exact table they were computed from
+    ds = create(df, "c.csv", owner=7)
+    s1 = frame_stamp(ds, load_frame(ds))
+    assert s1 and frame_stamp(ds, df.copy()) is None and frame_stamp(ds, None) is None
+    assert frame_stamp("../x", df) is None and prep_stamp("../x") is None and prep_stamp(ds) is None
+    before = _touched(_dir(ds))
+    time.sleep(0.05)
+    save_cached(ds, "page", s1, {"n": 1})
+    assert _touched(_dir(ds)) == before                  # opening a project is not a change
+    assert load_cached(ds, "page", s1) == {"n": 1}
+    assert load_cached(ds, "page", "other") is None and load_cached(ds, "page", None) is None
+    _cache.clear()                                       # restart: still valid
+    assert frame_stamp(ds, load_frame(ds)) == s1
+    save_frame(ds, df.head(2))                           # cleaned: no longer valid
+    held = load_frame(ds)
+    assert frame_stamp(ds, held) not in (None, s1)
+    df.to_pickle(_dir(ds) / "frame.pkl")                 # replaced by another process
+    assert frame_stamp(ds, held) is None
+    (_dir(ds) / "cache" / "page.json").write_text("{")   # damaged file: compute again
+    assert load_cached(ds, "page", s1) is None
+    save_prep(ds, "a", {}); p1 = prep_stamp(ds)
+    save_prep(ds, "a,b", {}); assert p1 and prep_stamp(ds) != p1
+    # saving a table while its project is being opened must never fail (Windows)
+    errors, stop = [], time.time() + 1.5
+    workers = [threading.Thread(target=hammer, args=(f,)) for f in
+               (lambda: save_frame(ds, df), lambda: frame_stamp(ds, load_frame(ds)), lambda: prep_stamp(ds),
+                lambda: save_prep(ds, "a", {}))]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    assert not errors, errors[:3]
+    delete_dataset(ds)
+    save_cached(ds, "page", "k", {})                     # a late save never brings a deleted project back
+    assert not _dir(ds).exists()
+    assert code_stamp("eda") == code_stamp("eda") != code_stamp("preprocessing")
+    # a source file that can't be read must not stop the app from starting: nothing saved is reused then
+    assert _ID.fullmatch(code_stamp("gone.py")) and code_stamp("gone.py") != code_stamp("gone.py")
+    # two saves at the same instant: the version never belongs to the other table
+    ds, tables = create(df, "two.csv"), [pd.DataFrame({"v": [k] * 2000}) for k in (1, 2)]
+    for _ in range(60):
+        both = [threading.Thread(target=save_frame, args=(ds, t)) for t in tables]
+        for w in both:
+            w.start()
+        for w in both:
+            w.join()
+        held = load_frame(ds)
+        assert frame_stamp(ds, held) and pd.read_pickle(_dir(ds) / "frame.pkl").equals(held), "wrong table under a valid version"
     print("store self-check passed")

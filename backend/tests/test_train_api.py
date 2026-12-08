@@ -41,6 +41,10 @@ except HTTPException as e:
 run = T.start_training({"id": ds, "models": ["logistic_regression"], "folds": 3})["run"]
 jobs.wait(run)
 assert T.run_status(ds, run)["state"] == "done"
+assert "log" not in T.run_status(ds, run)                      # only a page that asks for the live log gets it
+live = T.run_status(ds, run, since=0)
+assert live["log"][0]["text"] == "Started" and live["now"] >= live["finished"], live
+assert T.run_status(ds, run, since=len(live["log"]))["log"] == []
 res = T.run_results(ds, run)
 assert res["best"] == "logistic_regression" and res["models"]["logistic_regression"]["test"]["f1"] > 0.9, res
 model = joblib.load(T.run_model(ds, run, "").path)

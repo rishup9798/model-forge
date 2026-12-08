@@ -24,6 +24,10 @@ MAX_BYTES = config.MAX_UPLOAD_MB * 1024 * 1024
 # .xls needs the optional xlrd reader -- only offered when it is installed.
 ALLOWED = {".csv", ".tsv", ".json", ".xlsx"} | ({".xls"} if find_spec("xlrd") else set())
 
+# A saved analysis is reused only by the code and packages that made it. Read here, at import:
+# it must describe the code that is running, not a file edited since.
+_CODE = store.code_stamp("preprocessing", "eda", "api/common.py")
+
 http_log, payload_log, upload_log = logs.get("http"), logs.get("payload"), logs.get("upload")
 STILL_RUNNING_S = 15   # our starting point: how often a request that has not answered yet is reported
 # polled every 1.5 s while a run is going -- logged only when slow or failing (or at LOG_LEVEL=DEBUG)
@@ -98,11 +102,15 @@ class SafeJSONResponse(JSONResponse):
                           separators=(",", ":")).encode("utf-8")
 
 
-def _payload(df, filename, ds_id):
-    """The full analyze response for a frame: profile + quality report + charts +
-    a small row sample (for the Cleaning tab's preview grid). Shared by
-    /api/analyze and /api/clean so cleaned data re-renders identically."""
-    m = store.meta(ds_id) or {}
+def _analysis(df, ds_id):
+    """Profile, audit, charts and row sample of a table. Computed once per version of the
+    table and saved with the dataset: on 745,380 rows this took 24 s at every project open."""
+    stamp = store.frame_stamp(ds_id, df)
+    key = f"{stamp}|{_CODE}" if stamp else None
+    saved = store.load_cached(ds_id, "page", key)
+    if saved:
+        payload_log.info("page data for %s: the table has not changed, using the saved analysis", ds_id)
+        return saved
     payload_log.info("page data for %s: %s rows x %d columns", ds_id, f"{df.shape[0]:,}", df.shape[1])
     with logs.step(payload_log, "profile"):
         profile = profile_dataset(df)
@@ -113,12 +121,19 @@ def _payload(df, filename, ds_id):
         charts = {**chart_data(df), "builder": plot.builder_options(report["checks"])}
     with logs.step(payload_log, "EDA images"):
         eda = render_charts(df)
+    made = {"profile": profile, "report": report, "charts": charts, "eda": eda,
+            "sample": json.loads(df.head(50).to_json(orient="records"))}
+    store.save_cached(ds_id, "page", key, made)
+    return made
+
+
+def _payload(df, filename, ds_id):
+    """The full analyze response for a frame: profile + quality report + charts +
+    a small row sample (for the Cleaning tab's preview grid). Shared by
+    /api/analyze and /api/clean so cleaned data re-renders identically."""
+    m = store.meta(ds_id) or {}
     return {"id": ds_id, "filename": filename, "title": m.get("title") or filename,
-            "profile": profile,
-            "report": report,
-            "charts": charts,
-            "eda": eda,
-            "sample": json.loads(df.head(50).to_json(orient="records")),
+            **_analysis(df, ds_id),   # profile, report, charts, eda, sample
             "preprocess_options": execute.options(),
             "can_reset": store.has_original(ds_id), "ethics": m.get("ethics")}
 

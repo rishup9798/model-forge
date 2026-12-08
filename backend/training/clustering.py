@@ -34,7 +34,7 @@ from sklearn.metrics import calinski_harabasz_score, davies_bouldin_score, silho
 from sklearn.neighbors import NearestNeighbors
 from sklearn.pipeline import Pipeline
 
-from core import store
+from core import jobs, store
 from preprocessing import execute
 from training import params as P
 from training import train
@@ -294,6 +294,7 @@ def run(job, ds_id, settings):
     ctx = _context(ds_id)
     f = facts(ctx)
     M, seed = ctx["M"], ctx["seed"]
+    job.log(f"Data ready: {f['rows']:,} rows, {f['features']:,} features")
     rows = table(settings["k"])
     primary = settings["primary_metric"]
     higher = METRICS[primary][1]
@@ -303,9 +304,12 @@ def run(job, ds_id, settings):
                "versions": train.versions()}
     (job.dir / "models").mkdir(exist_ok=True)
     best = None
+    board = train._Board(job, "", rows, settings["models"])
     for i, key in enumerate(settings["models"]):
         job.check()
-        job.progress(model=rows[key]["label"], model_index=i + 1, models=len(settings["models"]))
+        board.update(i, state="running")
+        job.progress(model=rows[key]["label"], model_index=i + 1, models=len(settings["models"]), since=time.time())
+        job.log(f"{rows[key]['label']}: started (method {i + 1} of {len(settings['models'])})")
         row = rows[key]
         rec = {"label": row["label"], "family": row["family"], "params": settings["params"][key],
                "predicts": row["predicts"]}
@@ -328,8 +332,15 @@ def run(job, ds_id, settings):
             if v is not None and (best is None or (v > best[0] if higher else v < best[0])):
                 best = (v, key)
                 results["best"] = key
+            job.log(f"{row['label']}: {rec['clusters']} cluster{'' if rec['clusters'] == 1 else 's'}"
+                    + (f", {METRICS[primary][0]} {v:,.3f}" if v is not None else "") + f" ({jobs.dur(rec['fit_seconds'])})")
+            board.update(i, state="done", seconds=rec["fit_seconds"],
+                         result=f"{rec['clusters']} cluster{'' if rec['clusters'] == 1 else 's'}"
+                                + (f", {METRICS[primary][0]} {v:,.3f}" if v is not None else ""))
         except Exception as exc:  # noqa: BLE001 -- one method failing must not end the run
             rec["error"] = f"{type(exc).__name__}: {exc}"
+            job.log(f"{row['label']}: failed: {train._error_text(rec['error'])}")
+            board.update(i, state="failed", result=train._error_text(rec["error"]))
         results["models"][key] = rec
         store.write_json(job.dir / "results.json", results)
 
@@ -351,7 +362,6 @@ if __name__ == "__main__":
     from pathlib import Path
 
     import pandas as pd
-    from core import jobs
     warnings.filterwarnings("ignore")
     store.ROOT = Path(tempfile.mkdtemp())
     rng = np.random.default_rng(0)
@@ -380,6 +390,8 @@ if __name__ == "__main__":
     km = res["models"]["kmeans"]
     assert km["clusters"] == 3 and sorted(km["sizes"].values()) == [80, 80, 80], km["sizes"]
     assert km["scores"]["silhouette"] > 0.7 and km["scores"]["davies_bouldin"] < 0.5
+    lines = [x["text"] for x in jobs.read_log(ds, run_id)]
+    assert any(x.startswith(f"{km['label']}: 3 clusters, Silhouette 0.") for x in lines), lines
     # the reported silhouette is scikit-learn's on the same rows and labels
     ctx = _context(ds)
     labels = np.array(store.read_json(store.run_dir(ds, run_id) / "labels_kmeans.json"))
@@ -397,6 +409,7 @@ if __name__ == "__main__":
     r2 = jobs.start(ds, lambda job: run(job, ds, s2), s2, 300)
     jobs.wait(r2)
     db = store.read_json(store.run_dir(ds, r2) / "results.json")["models"]["dbscan"]
+    assert any(": 0 clusters (" in x["text"] for x in jobs.read_log(ds, r2)), jobs.read_log(ds, r2)
     assert db["noise"] == 240 and db["scores"]["silhouette"] is None and "fewer than 2" in db["scores_note"]
 
     # memory cap formula (spec §7): 1.2 x n(n-1)/2 x 8 bytes must fit half the RAM

@@ -9,7 +9,7 @@ import Icon from "./icons";
 
 const when = (t) => (t ? new Date(t * 1000).toLocaleString() : "—");
 
-export default function Projects({ onOpen, refreshKey }) {
+export default function Projects({ onOpen, opening, refreshKey }) {
   const [list, setList] = useState(null);
   const [err, setErr] = useState("");
   const [editing, setEditing] = useState(null); // {id, title}
@@ -75,7 +75,8 @@ export default function Projects({ onOpen, refreshKey }) {
                 <span className={`pill pill-${st.tone}`}>{st.label}</span>
                 <span className="project-when" title={when(p.updated)}>{ago(p.updated)}</span>
                 <div className="project-actions">
-                  <button type="button" className="btn btn-primary btn-sm" onClick={() => onOpen(p)}>Open</button>
+                  <button type="button" className="btn btn-primary btn-sm" disabled={opening === p.id}
+                          onClick={() => onOpen(p)}>{opening === p.id ? "Opening…" : "Open"}</button>
                   <button type="button" className="icon-btn" title="Rename" aria-label={`Rename ${p.title}`}
                           onClick={() => setEditing({ id: p.id, title: p.title })}>
                     <Icon name="pencil" size={16} />

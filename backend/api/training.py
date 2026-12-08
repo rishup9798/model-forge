@@ -4,12 +4,13 @@ curves. Routes only -- the work happens in training/ and core/jobs.py.
 A dataset preprocessed for clustering gets the clustering models (same routes)."""
 
 import io
+import time
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
 
 from api.auth import owner_guard
-from core import jobs, store
+from core import gpuload, jobs, store
 from training import clustering, curves, dataview, diagnostics, models, suggest, train, tuning
 
 
@@ -115,11 +116,15 @@ def list_runs(id: str):
 
 
 @router.get("/api/run")
-def run_status(id: str, run: str):
+def run_status(id: str, run: str, since: int | None = None):
+    """A run's status. With `since`: also its live log from that line on, the server's clock and the GPU's load."""
     s = jobs.status(id, run)
     if s is None:
         raise HTTPException(404, "Run not found.")
-    return s
+    if since is None:
+        return s
+    return {**s, "log": jobs.read_log(id, run, since), "now": time.time(),
+            "gpu": gpuload.read() if s.get("state") == "running" else None}
 
 
 @router.post("/api/run/cancel")
@@ -217,7 +222,8 @@ def run_epochs(id: str, run: str, model: str):
     """Live / finished epoch curves of one model: {metric, total, fits: {name: [[epoch, train, val]]}}.
     `model` must be one of the run's models -- it becomes part of a file path."""
     settings = store.read_json(_run_file(id, run, "settings.json")) or {}
-    if model not in (settings.get("models") or []):
+    on_board = [m["key"] for m in ((jobs.status(id, run) or {}).get("board") or {}).get("models", [])]
+    if model not in (settings.get("models") or []) + on_board:
         raise HTTPException(404, "No such model in this run.")
     return store.read_json(_run_file(id, run, "epochs") / f"{model}.json") or {}
 

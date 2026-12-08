@@ -27,7 +27,7 @@ export function stage(p) {
   return { label: "Uploaded", tone: "neutral" };
 }
 
-export default function Dashboard({ user, samples, current, onOpen, onContinue, onNew, onSample, onGo }) {
+export default function Dashboard({ user, samples, current, onOpen, opening, loading, onContinue, onNew, onSample, onGo }) {
   const [list, setList] = useState(null);
   const [results, setResults] = useState(null);
   const [err, setErr] = useState("");
@@ -114,8 +114,9 @@ export default function Dashboard({ user, samples, current, onOpen, onContinue, 
               <div className="dash-resume-bar" aria-hidden="true"><span style={{ width: `${(current.done / current.total) * 100}%` }} /></div>
             )}
           </div>
-          <button type="button" className="btn btn-primary" onClick={() => (current ? onContinue() : onOpen(resume))}>
-            Continue <Icon name="arrowRight" size={16} />
+          <button type="button" className="btn btn-primary" disabled={!current && opening === resume.id}
+                  onClick={() => (current ? onContinue() : onOpen(resume))}>
+            {!current && opening === resume.id ? "Opening…" : <>Continue <Icon name="arrowRight" size={16} /></>}
           </button>
         </section>
       )}
@@ -148,7 +149,8 @@ export default function Dashboard({ user, samples, current, onOpen, onContinue, 
                       </span>
                     </span>
                     <span className={`pill pill-${st.tone}`}>{st.label}</span>
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => onOpen(p)}>Open</button>
+                    <button type="button" className="btn btn-secondary btn-sm" disabled={opening === p.id}
+                            onClick={() => onOpen(p)}>{opening === p.id ? "Opening…" : "Open"}</button>
                   </li>
                 );
               })}
@@ -186,7 +188,8 @@ export default function Dashboard({ user, samples, current, onOpen, onContinue, 
                               title="Download the PDF report of this project">
                         <Icon name="download" size={15} /> {busy === p.id ? "Building…" : "PDF report"}
                       </button>
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => onOpen(p)}>Open</button>
+                      <button type="button" className="btn btn-secondary btn-sm" disabled={opening === p.id}
+                              onClick={() => onOpen(p)}>{opening === p.id ? "Opening…" : "Open"}</button>
                     </div>
                   </li>
                 );
@@ -230,7 +233,7 @@ export default function Dashboard({ user, samples, current, onOpen, onContinue, 
             <p className="dash-card-note">Datasets bundled with scikit-learn: a quick way to try the whole pipeline.</p>
             <div className="sample-list">
               {samples.map((s) => (
-                <button type="button" key={s.key} className="sample-btn" onClick={() => onSample(s.key, s.task)}
+                <button type="button" key={s.key} className="sample-btn" disabled={loading} onClick={() => onSample(s.key, s.task)}
                         title={`Target: ${s.target}`}>
                   <Icon name={s.task === "regression" ? "trendingUp" : s.task === "clustering" ? "scatter" : "target"} size={17} />
                   <span><b>{s.title}</b><span>{s.task}</span></span>

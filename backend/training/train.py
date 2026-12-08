@@ -18,6 +18,7 @@ from importlib.metadata import PackageNotFoundError, version
 import joblib
 import numpy as np
 from scipy.sparse import issparse
+from sklearn.metrics import check_scoring
 from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
 from sklearn.preprocessing import LabelEncoder
 
@@ -25,14 +26,16 @@ from core import jobs, store
 from preprocessing import advanced, execute
 from training import ensembles, models
 from training import params as P
-from training.metrics import METRICS, TASK_METRICS, adjusted_r2, score, scorers, summary
-from training.pipeline import Prep, build_pipeline, fit_fold, input_schema
+from training.metrics import METRICS, TASK_METRICS, adjusted_r2, metric_value, score, scorers, summary
+from training.pipeline import Prep, build_pipeline, fit_fold, input_schema, transform_steps
 
 DEFAULT_FOLDS = 5          # published default (scikit-learn cross_validate cv=5)
 MAX_FOLDS = 20             # our starting point: upper bound accepted from the UI
 IMBALANCE_CUT = 0.20       # our starting point: smallest class share below this suggests F1 / balanced accuracy
 VALIDATION_SHARE = 0.1     # published default (scikit-learn MLP validation_fraction=0.1)
 MAX_VALIDATION_SHARE = 0.5  # our starting point
+STEP_LINES = 1000          # our starting point: steps of one fit that each get a line in the live log, then...
+LOG_EVERY_S = 1            # ...our starting point: one line per this many seconds
 EPOCH_FLUSH_S = 1.0        # our starting point: live epoch file written at most once per second
 ESTIMATE_ROWS = 250        # our starting point: Estimate fits each model on 250, then 500 training rows
 ESTIMATE_EXP = (1.0, 3.0)  # our starting point: clip range for the measured time-growth exponent
@@ -124,9 +127,23 @@ def facts(ctx):
     return f
 
 
+# Saved facts are reused only by the code and packages that measured them (read at import: the code running).
+_CODE = store.code_stamp("preprocessing", "training")
+
+
+def _facts_key(ds_id):
+    """The facts depend on the table and the preprocessing (not `fingerprint`: it leaves out the group column)."""
+    frame, prep = store.frame_stamp(ds_id, store.load_frame(ds_id)), store.prep_stamp(ds_id)
+    return f"{frame}|{prep}|{_CODE}" if frame and prep else None
+
+
 def options(ds_id):
+    key = _facts_key(ds_id)   # before the data is read: a change meanwhile makes it outdated, never wrong
     ctx = load_context(ds_id)
-    f = facts(ctx)
+    f = store.load_cached(ds_id, "train", key)
+    if f is None:             # 745,380 rows: 12 s, at every Train page and every start of a run
+        f = facts(ctx)
+        store.save_cached(ds_id, "train", key, f)
     task, rows = ctx["task"], models.table(ctx["task"])
     picks = models.suggest(task, f, rows)
     binary = task == "classification" and len(ctx["classes"]) == 2
@@ -229,17 +246,53 @@ def _predictions(est, X, y):
     return out
 
 
-class _EpochLog:
-    """Collects one model's epoch curves (one line per fit) and writes them for the
-    live chart at most every EPOCH_FLUSH_S, plus at the end of each fit."""
+def _scored(metric, value):
+    """"F1 0.412" for the live log; "" without a score -- a log line must never fail a model."""
+    return "" if value is None or not math.isfinite(value) else f"{METRICS[metric][0]} {value:,.3f}"
 
-    def __init__(self, job, key):
-        self.job, self.path = job, job.dir / "epochs" / f"{key}.json"
-        self.data, self.fit, self.last, self.progress = {"metric": None, "total": None, "fits": {}}, None, 0.0, {}
 
-    def start(self, name, progress):
-        self.fit, self.progress = name, progress
-        self.data["fits"][name] = []
+def _error_text(exc_text):
+    return " ".join(str(exc_text).split())[:300]
+
+
+def _data_ready(job, f):
+    job.log(f"Data ready: {f['rows']:,} training rows, {f['features']:,} features")
+
+
+class _Live:
+    """What one model reports while it trains: its curve (one line per fit, written for the live chart at
+    most every EPOCH_FLUSH_S), the live log's lines, and where it is. Works for every model: those with
+    epochs, those whose library reports steps, and those that report nothing. each: how many steps of
+    a fit get their own line in the log."""
+
+    def __init__(self, job, key, each=None):
+        self.job, self.path, self.each, self.lines = job, job.dir / "epochs" / f"{key}.json", STEP_LINES if each is None else each, 0
+        self.data = {"metric": None, "total": None, "fits": {}}
+        self.fit, self.where, self.progress, self.last, self.logged = None, "", {}, 0.0, 0.0
+
+    def start(self, fit, progress, where):
+        self.fit, self.progress, self.where, self.logged, self.lines = fit, progress, where, 0.0, 0
+        self.data["fits"][fit] = []
+
+    def phase(self, name, text):
+        self.progress.update(phase=name, since=time.time())
+        self.job.progress(**self.progress)
+        self.job.log(f"{self.progress['model']}, {self.where}: {text}", step=True)
+
+    def line(self, text):
+        self.lines += 1
+        if self.lines <= self.each:
+            self.logged = time.time()
+            self.job.log(f"{self.progress['model']}, {self.where}: {text}", later=True)
+        elif time.time() - self.logged >= LOG_EVERY_S:
+            self.logged = time.time()
+            self.job.log(f"{self.progress['model']}, {self.where}: {text}", step=True)
+
+    def step(self, n):
+        if time.time() - self.last >= EPOCH_FLUSH_S:
+            self.last = time.time()
+            self.job.progress(**self.progress, fit_step=n)
+        self.line(f"step {n}")
 
     def extra(self, epoch, train_acc, val_acc):
         """Accuracy per epoch (classification networks, plan §11.1), drawn beside the loss."""
@@ -247,15 +300,48 @@ class _EpochLog:
 
     def __call__(self, epoch, total, train, val, metric):
         self.data["fits"][self.fit].append([epoch, train, val])
-        self.data["metric"], self.data["total"] = metric, total
+        self.data.update(metric=metric, total=total)
         if time.time() - self.last >= EPOCH_FLUSH_S:
             self.flush(epoch)
+        self.line(f"epoch {epoch} of {total}" + ("" if train is None else f", {metric} {train:.4g}")
+                  + ("" if val is None else f", validation {val:.4g}"))
 
     def flush(self, epoch=None):
+        if not self.data["fits"][self.fit]:
+            return
         self.last = time.time()
-        store.write_json(self.path, self.data)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            store.write_json(self.path, self.data)
+        except OSError as exc:
+            jobs.log.warning("curve %s not written: %r", self.path, exc)
         if epoch is not None:
             self.job.progress(**self.progress, epoch=epoch, epochs=self.data["total"])
+
+
+class _Board:
+    """The run's models for the live page: waiting, running, done or failed, with time and scores so far."""
+
+    def __init__(self, job, points, rows, keys):
+        self.job, self.points = job, points
+        self.models = [{"key": k, "label": rows[k]["label"], "device": rows[k].get("device", "cpu"), "state": "waiting",
+                        "done": 0, "total": 0, "scores": [], "seconds": None, "result": ""} for k in keys]
+        self.job.board(points, self.models)
+
+    def update(self, i, score=None, **fields):
+        m = self.models[i]
+        if score is not None and math.isfinite(score):
+            m["scores"].append([m["done"] + 1, round(float(score), 6)])
+        m.update(fields)
+        self.job.board(self.points, self.models)
+
+
+def _score_all(sc, pipe, X, y):
+    """Every metric of one fitted pipeline: the rows are prepared once and each kind of prediction is
+    made once (scikit-learn's multi-metric scorer), not once per metric. Same values as score()."""
+    model = pipe.steps[-1][1]
+    got = check_scoring(model, scoring=sc)(model, transform_steps(pipe.steps[:-1], X), y)
+    return {name: metric_value(name, v) for name, v in got.items()}
 
 
 def _train_score(primary, sc, est, X, y):
@@ -273,6 +359,7 @@ def run(job, ds_id, settings):
     models/<key>.joblib as soon as it is fitted, so a cancel keeps finished work."""
     ctx = load_context(ds_id)
     f = facts(ctx)
+    _data_ready(job, f)
     task, folds, seed = ctx["task"], settings["folds"], ctx["seed"]
     share = settings.get("validation_share", VALIDATION_SHARE)
     rows = dict(models.table(task))
@@ -296,6 +383,7 @@ def run(job, ds_id, settings):
                "versions": versions(), "clean_ops": ctx["clean_ops"], "features": ctx["features"],
                "facts": f, "notes": ctx["notes"], "models": {}, "best": None}
     best_rank = None
+    board = _Board(job, f"{METRICS[primary][0]} per fold", rows, keys)
     for sub in ("predictions", "epochs", "models"):
         (job.dir / sub).mkdir(exist_ok=True)
     for i, key in enumerate(keys):
@@ -304,7 +392,9 @@ def run(job, ds_id, settings):
                "device": row["device"]}
         if row.get("pipeline"):     # a tested pipeline: the step it adds, recorded with its result
             rec["pipeline_step"] = row["pipeline"]
-        fits_before = done
+        fits_before, model_t0 = done, time.time()
+        board.update(i, state="running", total=folds + 1, started=model_t0)
+        job.log(f"{row['label']}: started (model {i + 1} of {len(keys)}{', on the GPU' if row['device'] == 'gpu' else ''})")
         try:
             kwargs, fit, record = P.resolve(row, settings.get("params", {}).get(key))
             rec["params"] = record
@@ -313,37 +403,43 @@ def run(job, ds_id, settings):
                 rec["note"] = "class weights not supported by this model - trained without them"
             sc = scorers(task, n_classes, pos, hasattr(pipe, "predict_proba"), f.get("target_has_zero", False),
                          hasattr(pipe, "decision_function"))
-            log = _EpochLog(job, key) if row["epochs"] else None
+            live = _Live(job, key)
             fold_scores = {name: [] for name in sc}
             fit_times, n_val, n_feat, train_fold = [], [], [], []
             for k, (tr, va) in enumerate(splits + [(None, None)]):
                 job.check()
                 progress = {"key": key, "model": row["label"], "model_index": i + 1, "models": len(keys),
                             "fold": k + 1 if va is not None else "final", "folds": folds,
-                            "eta_seconds": _eta(t0, done, total)}
+                            "eta_seconds": _eta(t0, done, total), "eta_from": time.time(), "done": done, "total": total, "since": time.time()}
                 job.progress(**progress)
-                if log:
-                    log.start(f"fold {k + 1}" if tr is not None else "final", progress)
+                if tr is None:
+                    job.log(f"{row['label']}: final fit on all {len(y_tr):,} training rows")
+                live.start(f"fold {k + 1}" if tr is not None else "final", progress,
+                           f"fold {k + 1} of {folds}" if tr is not None else "final fit")
                 rows_X, rows_y = (X_tr.iloc[tr], y_tr[tr]) if tr is not None else (X_tr, y_tr)
                 rows_g = None if groups is None else (groups[tr] if tr is not None else groups)
                 t = time.time()
                 fitted, info = fit_fold(pipe, row, fit, rows_X, rows_y, share, seed, task,
-                                        log or (lambda *a: None), job.check, classes, rows_g)
+                                        live, job.check, classes, rows_g)
                 fit_times.append(time.time() - t)
-                if log:
-                    log.flush()
+                live.flush()
                 done += 1
+                progress["done"] = done
+                live.phase("scoring", f"trained in {jobs.dur(fit_times[-1])} with its preparation, now scoring")
                 if tr is None:
                     break
                 train_fold.append(_train_score(primary, sc, fitted, rows_X, rows_y))
-                for name, scorer in sc.items():
-                    fold_scores[name].append(score(name, scorer, fitted, X_tr.iloc[va], y_tr[va]))
+                for name, v in _score_all(sc, fitted, X_tr.iloc[va], y_tr[va]).items():
+                    fold_scores[name].append(v)
                 n_val.append(len(va))
                 n_feat.append(fitted.named_steps["prep"].n_features_out_)
+                got = _scored(primary, fold_scores[primary][-1]) if primary in sc else ""
+                job.log(f"{row['label']}, fold {k + 1} of {folds}: {got or 'done'} ({jobs.dur(time.time() - t)})")
+                board.update(i, fold_scores[primary][-1] if primary in sc else None, done=k + 1)
             final = fitted
             if task == "regression":
                 fold_scores["adj_r2"] = [adjusted_r2(r, n, p) for r, n, p in zip(fold_scores["r2"], n_val, n_feat)]
-            test = {name: score(name, scorer, final, X_te, y_te) for name, scorer in sc.items()}
+            test = _score_all(sc, final, X_te, y_te)
             if task == "regression":
                 test["adj_r2"] = adjusted_r2(test["r2"], len(y_te), final.named_steps["prep"].n_features_out_)
             model_path = job.dir / "models" / f"{key}.joblib"
@@ -363,13 +459,20 @@ def run(job, ds_id, settings):
             rank = _rank(rec, primary, higher)
             if key != "baseline" and rank is not None and (best_rank is None or rank < best_rank):
                 best_rank, results["best"] = rank, key
+            cv, held_out = (_scored(primary, v) for v in ((rec["cv"].get(primary) or {}).get("mean"), test.get(primary)))
+            job.log(f"{row['label']}: done in {jobs.dur(time.time() - model_t0)}" + (f", {cv} in cross-validation" if cv else "")
+                    + (f", {held_out} on the test set" if held_out else ""))
+            board.update(i, state="done", done=folds + 1, seconds=round(time.time() - model_t0, 1), result=cv)
         except jobs.Stopped:
+            board.update(i, state="stopped", seconds=round(time.time() - model_t0, 1))
             results["models"][key] = {**rec, "error": "stopped before this model finished"}
             store.write_json(job.dir / "results.json", results)
             raise
         except Exception as exc:  # noqa: BLE001 -- one model failing must not end the run
             rec["error"] = f"{type(exc).__name__}: {exc}"
             done = fits_before + folds + 1
+            job.log(f"{row['label']}: failed: {_error_text(rec['error'])}")
+            board.update(i, state="failed", seconds=round(time.time() - model_t0, 1), result=_error_text(rec["error"]))
         results["models"][key] = rec
         store.write_json(job.dir / "results.json", results)
 
@@ -383,16 +486,19 @@ def estimate(job, ds_id, settings):
     m = Prep(ctx["prep"]["columns"], ctx["prep"]["pipeline"], ctx["task"]).fit_transform(ctx["X_tr"], ctx["y_tr"])
     prep_s = time.time() - t
     n, folds = m.shape[0], settings["folds"]
+    _data_ready(job, {"rows": n, "features": m.shape[1]})
     fold_rows = n * (folds - 1) / folds
     s2 = min(2 * ESTIMATE_ROWS, n)
     s1 = max(2, s2 // 2)
     order = np.random.default_rng(ctx["seed"]).permutation(n)[:s2]
     rows = models.table(ctx["task"])
     keys = ["baseline"] + settings["models"]
+    board = _Board(job, "", rows, keys)
     out = {"kind": "estimate", "prep_seconds": round(prep_s, 3), "sample_rows": [s1, s2], "estimates": {}}
     for i, key in enumerate(keys):
         job.check()
-        job.progress(model=rows[key]["label"], model_index=i + 1, models=len(keys))
+        job.progress(model=rows[key]["label"], model_index=i + 1, models=len(keys), since=time.time())
+        board.update(i, state="running")
         try:
             kwargs, _fit, _record = P.resolve(rows[key], settings.get("params", {}).get(key))
             times = []
@@ -407,10 +513,14 @@ def estimate(job, ds_id, settings):
             per_fit = times[1] * (fold_rows / s2) ** exp + prep_s * fold_rows / n
             out["estimates"][key] = {"seconds_small": round(times[0], 3), "seconds_large": round(times[1], 3),
                                      "exponent": round(exp, 2), "projected_seconds": per_fit * (folds + 1)}
+            job.log(f"{rows[key]['label']}: about {jobs.dur(per_fit * (folds + 1))} for the full run")
+            board.update(i, state="done", result=f"about {jobs.dur(per_fit * (folds + 1))}")
         except jobs.Stopped:
             raise
         except Exception as exc:  # noqa: BLE001
             out["estimates"][key] = {"error": f"{type(exc).__name__}: {exc}"}
+            job.log(f"{rows[key]['label']}: failed: {_error_text(out['estimates'][key]['error'])}")
+            board.update(i, state="failed", result=_error_text(out["estimates"][key]["error"]))
         store.write_json(job.dir / "results.json", out)
 
 
@@ -449,7 +559,7 @@ if __name__ == "__main__":
     import warnings
     from pathlib import Path
     import pandas as pd
-    from sklearn.base import BaseEstimator, clone
+    from sklearn.base import BaseEstimator, ClassifierMixin, clone
     from sklearn.metrics import average_precision_score
     from sklearn.model_selection import cross_validate
     from training.metrics import _NEGATED
@@ -510,6 +620,13 @@ if __name__ == "__main__":
         assert not set(p.named_steps["prep"].seen_index_) & set(ctx["X_tr"].index[va]), "prep saw scored rows"
         for k, s in sc.items():
             ours[k].append(score(k, s, p, ctx["X_tr"].iloc[va], ctx["y_tr"][va]))
+        # all metrics at once = each metric on its own, with the rows prepared only once
+        prep, real = p.named_steps["prep"], type(p.named_steps["prep"]).transform
+        passes = []
+        type(prep).transform = lambda self, X: passes.append(1) or real(self, X)
+        assert _score_all(sc, p, ctx["X_tr"].iloc[va], ctx["y_tr"][va]) == {k: v[-1] for k, v in ours.items()}
+        type(prep).transform = real
+        assert passes == [1], passes
     ref = cross_validate(pipe, ctx["X_tr"], ctx["y_tr"], cv=splits, scoring=sc)
     for k in sc:
         expect = -ref[f"test_{k}"] if k in _NEGATED else ref[f"test_{k}"]
@@ -655,8 +772,90 @@ if __name__ == "__main__":
 
     # 9. estimate projects a time per model, with the chosen parameters
     s_e = validate(ds, {"models": ["logistic_regression"], "folds": 3, "time_limit_min": 5}, kind="estimate")
-    _, est = results_of(ds, lambda job: estimate(job, ds, s_e), s_e)
+    r_e, est = results_of(ds, lambda job: estimate(job, ds, s_e), s_e)
     assert est["estimates"]["logistic_regression"]["projected_seconds"] > 0 and "baseline" in est["estimates"], est
+    lines = [x["text"] for x in jobs.read_log(ds, r_e)]
+    assert any(x.startswith("Logistic regression: about ") and x.endswith(" for the full run") for x in lines), lines
+
+    # 9b. the facts are measured once per table + preprocessing, and again when either changes
+    dc, calls, real_facts = preprocess(df, "label", "classification", cols), [], facts
+    facts = lambda c: calls.append(1) or real_facts(c)  # noqa: E731
+    first = options(dc)
+    assert options(dc) == first and calls == [1], calls
+    again = execute.apply_plan(df, "label", cols, task="classification", test_size=0.4)
+    again["fitted"]["clean_ops"] = []
+    store.save_prep(dc, again["csv"], again["fitted"])
+    assert options(dc)["facts"]["rows"] < first["facts"]["rows"] and calls == [1, 1], calls
+    facts = real_facts
+
+    # 9c. the live log works for ANY model in the table, without code of its own: these two are
+    # unknown to the app. Plain always gives the most frequent class; Broken can't be fitted.
+    class Plain(ClassifierMixin, BaseEstimator):
+        def fit(self, X, y):
+            self.classes_, counts = np.unique(y, return_counts=True)
+            self.top_ = self.classes_[counts.argmax()]
+            return self
+
+        def predict(self, X):
+            return np.full(X.shape[0], self.top_)
+
+    class Broken(Plain):
+        def fit(self, X, y):
+            raise RuntimeError("no\nluck")
+
+    real_table, tree_row = models.table, models.table("classification")["decision_tree"]
+    new = {k: {**tree_row, "label": name, "params": [], "resolve": None, "balanced": None, "make": make}
+           for k, name, make in (("brand_new", "Brand new model", lambda seed: Plain()),
+                                 ("broken", "Broken model", lambda seed: Broken()))}
+    models.table = lambda task: {**real_table(task), **(new if task == "classification" else {})}
+    EPOCH_FLUSH_S = 0
+    s_new = validate(ds, {"models": ["brand_new", "broken", "logistic_regression", "mlp"], "folds": 3, "time_limit_min": 5,
+                          "primary_metric": "balanced_accuracy", "params": {"mlp": {"max_iter": 3, "hidden_layer_sizes": "4"}}})
+    r_new, res_new = results_of(ds, lambda job: run(job, ds, s_new), s_new)
+    lines = [x["text"] for x in jobs.read_log(ds, r_new)]
+    has = lambda start: any(x.startswith(start) for x in lines)
+    assert has("Data ready: ") and has("Brand new model: started (model 2 of 5"), lines
+    assert all(has(f"Brand new model, fold {k} of 3: Balanced accuracy 0.333 (") for k in (1, 2, 3)), lines
+    assert has("Brand new model: final fit on all ") and has("Brand new model: done in "), lines
+    assert "Broken model: failed: RuntimeError: no luck" in lines and "error" in res_new["models"]["broken"], lines
+    assert has("Logistic regression, fold 2 of 3: step 1") and has("Logistic regression, final fit: step 1"), lines
+    assert has("Neural network (MLP), fold 1 of 3: epoch 3 of 3, log loss ") and lines[-1].startswith("Finished in"), lines
+    # every part of a fit has its line, for any model
+    assert all(has(f"Brand new model, fold 2 of 3: {x}") for x in ("preparing ", "training on ", "trained in ")), lines
+    # the board: every model of the run with its state, time and score per fold -- nothing knows a model by name
+    board = jobs.status(ds, r_new)["board"]
+    rows_ = {m["key"]: m for m in board["models"]}
+    assert board["points"] == "Balanced accuracy per fold" and list(rows_) == ["baseline", "brand_new", "broken", "logistic_regression", "mlp"], board
+    assert rows_["brand_new"]["state"] == "done" and len(rows_["brand_new"]["scores"]) == 3 and rows_["brand_new"]["seconds"] >= 0, rows_
+    assert rows_["brand_new"]["result"].startswith("Balanced accuracy 0.333") and rows_["broken"]["state"] == "failed", rows_
+    said = []
+    quiet = type("J", (), {"dir": store.run_dir(ds, r_new), "log": lambda self, text, **k: said.append(text), "progress": lambda self, **k: None})()
+    locked = _Live(quiet, "locked")                        # a curve that can't be written costs the curve, not the fit
+    locked.start("fold 1", {"model": "m"}, "fold 1 of 3")
+    real_write, store.write_json = store.write_json, lambda *a: (_ for _ in ()).throw(PermissionError("locked"))
+    locked(1, 5, 0.5, None, "loss")
+    store.write_json = real_write
+    quiet.dir = store.run_dir(ds, r_new) / "new run"       # a search starts before the run has its folder for curves
+    first = _Live(quiet, "x")
+    first.start("fold 1", {"model": "m"}, "fold 1 of 3")
+    first(1, 5, 0.5, None, "loss")
+    assert store.read_json(first.path)["fits"] == {"fold 1": [[1, 0.5, None]]}
+    for each, lines_ in ((None, STEP_LINES), (0, 1)):      # each step up to a limit, then at most one line per second
+        said.clear()
+        long = _Live(quiet, "x", each)
+        long.start("fold 1", {"model": "m"}, "fold 1 of 3")
+        for i in range(5000):
+            long.step(i + 1)
+        assert lines_ <= len(said) < lines_ + 9 and said[0] == "m, fold 1 of 3: step 1", (len(said), said[:3])
+    prog = jobs.status(ds, r_new)["progress"]
+    assert prog["phase"] == "scoring" and prog["total"] == 20 and prog["since"] <= time.time(), prog
+    models.table, EPOCH_FLUSH_S = real_table, 1.0
+    # a metric that has no score per fold is no problem for the log
+    s_adj = validate(ds_r, {"models": ["ridge"], "folds": 3, "primary_metric": "adj_r2", "time_limit_min": 5})
+    r_adj, res_adj = results_of(ds_r, lambda job: run(job, ds_r, s_adj), s_adj)
+    lines = [x["text"] for x in jobs.read_log(ds_r, r_adj)]
+    assert "error" not in res_adj["models"]["ridge"] and any(x.startswith("Ridge regression, fold 1 of 3: done (") for x in lines), lines
+    assert _scored("f1", None) == _scored("f1", float("nan")) == "" and _scored("rmse", 1234.5) == "RMSE 1,234.500"
 
     # 10. data cleaned again after preprocessing -> refuse instead of training on a mismatch
     store.add_clean_ops(ds, [{"op": "trim_whitespace", "column": "msg"}])

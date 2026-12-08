@@ -4,12 +4,14 @@
 // the preprocessed rows; scores, elbow, silhouette plot, 2-D view, dendrogram, and the
 // rows with their cluster as CSV.
 import { useEffect, useRef, useState } from "react";
+import { task as showTask } from "./activity.js";
 import { call, download, fmt } from "./apiclient";
 import { COLORS, Figure, LinePlot, ScatterPlot } from "./chartkit";
 import ParamsForm from "./params";
+import RunLog from "./runpanel";
+import { ACTIVE } from "./runlog.js";
 
-const ACTIVE = ["queued", "running"];
-const POLL_MS = 1500;
+const POLL_MS = 1000;
 const POLL_RETRIES = 3; // our starting point: failed status reads in a row before giving up
 
 function SilhouettePlot({ data, title }) {
@@ -66,34 +68,55 @@ export default function Clusters({ data, opt, onReload, onTrained }) {
   const [primary, setPrimary] = useState(opt.defaults.primary_metric);
   const [run, setRun] = useState(null);
   const [status, setStatus] = useState(null);
+  const [log, setLog] = useState([]);             // the run's live log lines
   const [res, setRes] = useState(null);
   const [view, setView] = useState("");
   const [err, setErr] = useState("");
   const [history, setHistory] = useState([]);
   const timer = useRef(null);
-  useEffect(() => () => clearTimeout(timer.current), []);
+  const [starting, setStarting] = useState(false); // from the click until the run exists
+  const gone = useRef(false);                      // this page was left: an answer still on its way is dropped
+  useEffect(() => {
+    gone.current = false;
+    return () => { gone.current = true; clearTimeout(timer.current); };
+  }, []);
+  // a run that is still going (the page was refreshed, the project reopened): follow it again
+  useEffect(() => {
+    if (!opt.live) return;
+    setRun(opt.live.run_id); setStatus(opt.live); setLog([]);
+    poll(opt.live.run_id, 0, [], 0);
+  }, [opt]); // eslint-disable-line react-hooks/exhaustive-deps
   const loadHistory = () => call(`/api/runs/summary?id=${data.id}`).then((r) => setHistory(r.filter((x) => x.task === "clustering"))).catch(() => {});
   useEffect(() => { loadHistory(); }, [data.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  function poll(id, misses = 0) {
+  // lines: the log read so far; each answer brings only the new ones
+  function poll(id, misses = 0, lines = [], wait = POLL_MS) {
+    clearTimeout(timer.current);
     timer.current = setTimeout(async () => {
       try {
-        const [s, r] = await Promise.all([call(`/api/run?id=${data.id}&run=${id}`), call(`/api/run/results?id=${data.id}&run=${id}`)]);
-        setStatus(s);
+        const [s, r] = await Promise.all([call(`/api/run?id=${data.id}&run=${id}&since=${lines.length}`), call(`/api/run/results?id=${data.id}&run=${id}`)]);
+        if (gone.current) return;
+        const all = s.log?.length ? [...lines, ...s.log] : lines;
+        setStatus(s); setLog(all);
         if (r.models) { setRes(r); if (!view && r.best) setView(r.best); }
-        if (ACTIVE.includes(s.state)) poll(id);
+        if (ACTIVE.includes(s.state)) poll(id, 0, all);
         else { loadHistory(); if (s.state === "done") onTrained?.(); }
-      } catch (e) { if (misses < POLL_RETRIES) poll(id, misses + 1); else setErr(e.message); }
-    }, POLL_MS);
+      } catch (e) {
+        if (gone.current) return;
+        if (misses < POLL_RETRIES) poll(id, misses + 1, lines); else setErr(e.message);
+      }
+    }, wait);
   }
 
   async function start() {
-    setErr(""); setRes(null); setView("");
+    setErr(""); setRes(null); setView(""); setStarting(true);
     try {
-      const { run: id } = await call("/api/train", { id: data.id, models: picked, primary_metric: primary,
-                                                      params: Object.fromEntries(picked.map((k) => [k, params[k] || {}])) });
-      setRun(id); setStatus({ state: "queued" }); poll(id);
-    } catch (e) { setErr(e.message); }
+      const { run: id } = await showTask({ title: "Starting the clustering run…" }, () => call("/api/train", {
+        id: data.id, models: picked, primary_metric: primary,
+        params: Object.fromEntries(picked.map((k) => [k, params[k] || {}])) }));
+      setRun(id); setStatus({ state: "queued" }); setLog([]); poll(id);
+      setTimeout(() => document.getElementById("run-log")?.scrollIntoView({ behavior: "smooth", block: "nearest" }), 60);
+    } catch (e) { setErr(e.message); } finally { setStarting(false); }
   }
 
   const running = status && ACTIVE.includes(status.state);
@@ -152,10 +175,10 @@ export default function Clusters({ data, opt, onReload, onTrained }) {
               {opt.metrics.map((x) => <option key={x.key} value={x.key}>{x.label}{x.higher_is_better ? "" : " (lower is better)"}</option>)}
             </select>
           </label>
-          <button className="primary" disabled={running || !picked.length} onClick={start}>Run clustering</button>
+          <button className="primary" disabled={running || starting || !picked.length} onClick={start}>{starting ? "Starting…" : "Run clustering"}</button>
           <button className="ghost" disabled={running} onClick={onReload}>Refresh (after re-preprocessing)</button>
         </div>
-        {status && <p className="note">Clustering: {status.state}{running && status.progress?.model ? ` · ${status.progress.model}` : ""}{status.error ? ` · ${status.error}` : ""}</p>}
+        {status && <RunLog kind="cluster" status={status} lines={log} dsId={data.id} runId={run} />}
       </div>
       {err && <div className="error">{err}</div>}
 
@@ -204,8 +227,9 @@ export default function Clusters({ data, opt, onReload, onTrained }) {
           {history.map((h) => (
             <div key={h.run_id} className="note" style={{ margin: "3px 0" }}>
               {new Date(h.created * 1000).toLocaleString()} · {h.state} · {h.models.map((x) => x.label).join(", ")}{" "}
-              <button className="ghost" disabled={h.state !== "done"} onClick={async () => {
-                setRun(h.run_id); setStatus({ state: h.state });
+              <button className="ghost" disabled={running || (h.state !== "done" && (ACTIVE.includes(h.state) || !h.models.length))} onClick={async () => {
+                setRun(h.run_id); setStatus({ state: h.state }); setLog([]);
+                call(`/api/run?id=${data.id}&run=${h.run_id}&since=0`).then((s) => { setStatus(s); setLog(s.log || []); }).catch(() => {});
                 const r = await call(`/api/run/results?id=${data.id}&run=${h.run_id}`); setRes(r); setView(r.best || Object.keys(r.models)[0]);
               }}>Open</button>
             </div>

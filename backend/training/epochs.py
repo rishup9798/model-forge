@@ -5,7 +5,8 @@ fit_model(row, model, X, y, X_val, y_val, fit, on_epoch, check, classes)
   fit         {"early_stopping": bool, "patience": int} (empty for one-call models)
   on_epoch    on_epoch(epoch, total, train_loss, val_loss, metric_name); a logger that also
               wants accuracy per epoch (plan §11.1, neural networks) has a method
-              on_epoch.extra(epoch, train_accuracy, val_accuracy) -- classification only
+              on_epoch.extra(epoch, train_accuracy, val_accuracy) -- classification only;
+              one with on_epoch.step(n) hears the steps of a model without epochs (see _fit_live)
   check       raises jobs.Stopped on cancel / time limit; polled every epoch
 returns (fitted model, info) -- info: epochs_trained, best_epoch, total, metric
 
@@ -18,6 +19,8 @@ only -- it cannot score other rows mid-fit), HistGradientBoosting X_val/y_val
 import copy
 
 import numpy as np
+from sklearn.base import clone
+from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor, RandomForestClassifier, RandomForestRegressor
 from sklearn.metrics import log_loss
 
 ACC_ROWS = 2000   # our starting point: training rows scored for the per-epoch training accuracy (a fixed sample)
@@ -64,11 +67,66 @@ def _early(fit, X_val):
     return bool(fit.get("early_stopping")) and X_val is not None
 
 
+class _Steps:
+    """A scikit-learn callback: counts a fit's finished steps (logistic regression: solver
+    iterations) and lets cancel / the time limit stop it in between."""
+
+    def __init__(self, step, stop):
+        self.step, self.stop, self.n = step, stop, 0
+
+    def setup(self, estimator, context):
+        pass
+
+    def teardown(self, estimator, context):
+        pass
+
+    def on_fit_task_begin(self, estimator, context, **_):
+        pass
+
+    def on_fit_task_end(self, estimator, context, **_):
+        if self.stop.poll():
+            self.stop.reraise()
+        if context.parent is not None:   # None = the fit as a whole
+            self.n += 1
+            if self.step:
+                self.step(self.n)
+
+
+_FORESTS = (RandomForestClassifier, RandomForestRegressor, ExtraTreesClassifier, ExtraTreesRegressor)
+
+
+def _fit(model, X, y):
+    """Forests build their trees on every CPU thread. The trees' seeds are drawn first, so the forest is the
+    same as with one thread. Only the fit: predictions from many threads are added up in a random order,
+    which can change a score's last decimals."""
+    if not isinstance(model, _FORESTS) or model.n_jobs is not None:
+        return model.fit(X, y)
+    try:
+        return model.set_params(n_jobs=-1).fit(X, y)
+    finally:
+        model.set_params(n_jobs=None)
+
+
+def _fit_live(model, X, y, step, check):
+    """model.fit with live steps if the model supports scikit-learn's callbacks. It is asked,
+    never listed by name, so models that get the support later are covered too."""
+    if not hasattr(model, "set_callbacks"):
+        return _fit(model, X, y)
+    stop = _Stop(check)
+    try:
+        return model.set_callbacks(_Steps(step, stop)).fit(X, y)
+    except Exception:  # noqa: BLE001 -- reporting must never cost a model: fit once more without it
+        stop.reraise()
+    finally:
+        model.set_callbacks()   # a model that keeps its callback can't be saved
+    return clone(model).fit(X, y)
+
+
 def fit_model(row, model, X, y, X_val, y_val, fit, on_epoch, check, classes=None):
     family = row["epochs"]
     if family is None:
         check()
-        return model.fit(X, y), {}
+        return _fit_live(model, X, y, getattr(on_epoch, "step", None), check), {}
     return _ADAPTERS[family](model, X, y, X_val, y_val, fit, on_epoch, check, classes)
 
 
@@ -249,6 +307,8 @@ _ADAPTERS = {"mlp": _mlp, "xgboost": _xgboost, "lightgbm": _lightgbm, "catboost"
 if __name__ == "__main__":
     import pickle
     import warnings
+
+    from sklearn.linear_model import LogisticRegression
     from training import models, params
     warnings.filterwarnings("ignore")
 
@@ -261,6 +321,66 @@ if __name__ == "__main__":
     y_c = (X[:, 0] + 0.8 * rng.normal(size=n) > 0).astype(int)
     y_r = X[:, 0] * 3 + rng.normal(size=n)
     tr, va = slice(0, 700), slice(700, n)
+
+    # models without epochs: live steps when the model itself can report them, on any path the same model
+    def steps_to(sink):
+        def logger(*a):
+            pass
+        logger.step = sink
+        return logger
+
+    lr = models.table("classification")["logistic_regression"]
+    plain, seen = lr["make"](0).fit(X, y_c), []
+    live, _ = fit_model(lr, lr["make"](0), X, y_c, None, None, {}, steps_to(seen.append), lambda: None)
+    assert seen and seen == list(range(1, len(seen) + 1)), seen
+    assert np.array_equal(live.coef_, plain.coef_) and pickle.dumps(live) == pickle.dumps(plain)
+
+    def broken(n):
+        raise RuntimeError("reporting is broken")
+    live, _ = fit_model(lr, lr["make"](0), X, y_c, None, None, {}, steps_to(broken), lambda: None)
+    assert np.array_equal(live.coef_, plain.coef_) and pickle.dumps(live) == pickle.dumps(plain)
+
+    class Unsendable(type(lr["make"](0))):   # a model that can't work with a reporter attached (say, fits in processes)
+        def fit(self, X, y):
+            if hasattr(self, "_skl_callbacks"):
+                raise TypeError("can't send the reporter to another process")
+            return super().fit(X, y)
+    live, _ = fit_model(lr, Unsendable(), X, y_c, None, None, {}, lambda *a: None, lambda: None)
+    assert np.array_equal(live.coef_, LogisticRegression().fit(X, y_c).coef_)
+
+    polls, seen = [], []
+
+    def stop_soon():
+        polls.append(1)
+        if len(polls) > 3:
+            raise Stopped()
+    try:
+        fit_model(lr, lr["make"](0), X, y_c, None, None, {}, steps_to(seen.append), stop_soon)
+        raise AssertionError("cancel ignored inside the fit")
+    except Stopped:
+        assert len(seen) <= 5, seen
+    # forests: trees built on every thread, then exactly the model one thread gives, saved settings included
+    from sklearn import ensemble
+    from sklearn.base import is_classifier
+    threads, real_fit = [], ensemble._forest.BaseForest.fit
+
+    def spy(self, *a, **k):
+        threads.append(self.n_jobs)
+        return real_fit(self, *a, **k)
+    Xf, yf = np.random.default_rng(0).normal(size=(400, 5)), np.arange(400) % 3
+    for task_, key in (("classification", "random_forest"), ("classification", "extra_trees"), ("regression", "random_forest")):
+        row_ = models.table(task_)[key]
+        one = row_["make"](0).fit(Xf, yf)
+        ensemble._forest.BaseForest.fit = spy
+        many, _ = fit_model(row_, row_["make"](0), Xf, yf, None, None, {}, steps_to(print), lambda: None)
+        ensemble._forest.BaseForest.fit = real_fit
+        ask = "predict_proba" if is_classifier(one) else "predict"
+        assert threads.pop() == -1 and many.get_params() == one.get_params() and many.n_jobs is None, key
+        assert np.array_equal(getattr(many, ask)(Xf), getattr(one, ask)(Xf)), key
+        assert all(np.array_equal(a.tree_.threshold, b.tree_.threshold) for a, b in zip(many.estimators_, one.estimators_)), key
+    tree, seen = models.table("classification")["decision_tree"], []
+    fitted, _ = fit_model(tree, tree["make"](0), X, y_c, None, None, {}, steps_to(seen.append), lambda: None)
+    assert seen == [] and np.array_equal(fitted.predict(X), tree["make"](0).fit(X, y_c).predict(X))
 
     for task, y in (("classification", y_c), ("regression", y_r)):
         rows = models.table(task)

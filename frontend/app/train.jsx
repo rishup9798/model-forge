@@ -1,20 +1,22 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { task as showTask } from "./activity.js";
 import { call, download, dur, fmt } from "./apiclient";
 import Clusters from "./clusters";
 import DataPreview from "./datapreview";
 import EnsemblePicker from "./ensembles";
-import EpochChart from "./epochchart";
 import Icon from "./icons";
 import ModelCards, { Preparing } from "./modelcards";
 import { ModelWindow, RunNotice } from "./modelwindow";
+import RunLog from "./runpanel";
+import { ACTIVE, findLive } from "./runlog.js";
 import RunHistory from "./runs";
 import ModelTester from "./tester";
 import TuneSettings, { TuneTrials, gridCount } from "./tuning";
 
-const ACTIVE = ["queued", "running"];
-const POLL_MS = 1500; // our starting point: status refresh while a run is active
+const POLL_MS = 1000; // our starting point: status refresh while a run is active
+const STARTING = { train: "Starting the training run…", tune: "Starting the parameter search…", estimate: "Starting the time estimate…" };
 const POLL_RETRIES = 3; // our starting point: failed status reads in a row before giving up
 const LEADERS_K = 3;  // the backend's leader rule default (training/tuning.py)
 const NOTIFY_KEY = "modelforge_notify_done"; // this browser's "Notify me when it finishes" choice
@@ -28,6 +30,7 @@ export default function Train({ data, target, active, onResults, onAsk, onTraine
   const [opt, setOpt] = useState(null);
   const [err, setErr] = useState("");
   const [loading, setLoading] = useState(false);
+  const [starting, setStarting] = useState(""); // "train" | "tune" | "estimate" from the click until the run exists
   const [picked, setPicked] = useState([]);
   const [params, setParams] = useState({});      // model key -> edited values
   const [suggestion, setSuggestion] = useState(null);
@@ -43,22 +46,23 @@ export default function Train({ data, target, active, onResults, onAsk, onTraine
   const [spaces, setSpaces] = useState({});
   const [run, setRun] = useState(null); // {id, kind}
   const [status, setStatus] = useState(null);
+  const [log, setLog] = useState([]);             // the run's live log lines
   const [results, setResults] = useState(null);
   const [tuning, setTuning] = useState(null);
   const [estimates, setEstimates] = useState({});
-  const [curves, setCurves] = useState(null);     // {key, data}
   const [detail, setDetail] = useState(null);    // {key, tab: charts|explain|curves|epochs} -> model window
   const [notice, setNotice] = useState(null);    // {ok, title, body} -> "training finished" card
   const [notify, setNotify] = useState(false);   // desktop pop-up when a run ends in a background tab
   const [refreshKey, setRefreshKey] = useState(0);
   const timer = useRef(null);
+  const gone = useRef(false);                    // this page was left: an answer still on its way is dropped
   const notifyRef = useRef(false);               // read by the poll closure, which outlives renders
 
   async function load() {
     setLoading(true); setErr("");
     try {
-      const o = await call(`/api/train/options?id=${data.id}`);
-      setOpt(o);
+      const [o, runs] = await Promise.all([call(`/api/train/options?id=${data.id}`), call(`/api/runs?id=${data.id}`).catch(() => null)]);
+      setOpt({ ...o, live: findLive(runs, o.task === "clustering" ? ["cluster"] : ["train", "tune", "estimate"]) });
       if (o.task === "clustering") return;
       setPicked([]); setTouched(false); setSuggestion(null); setEnsembles([]);
       loadSuggestion();
@@ -72,7 +76,17 @@ export default function Train({ data, target, active, onResults, onAsk, onTraine
   }
 
   useEffect(() => { if (active && !opt && !loading) load(); }, [active]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => clearTimeout(timer.current), []);
+  useEffect(() => {
+    gone.current = false;
+    return () => { gone.current = true; clearTimeout(timer.current); };
+  }, []);
+  // a run that is still going (the page was refreshed, the project reopened): follow it again
+  useEffect(() => {
+    if (!opt?.live || opt.task === "clustering") return;
+    const r = { id: opt.live.run_id, kind: opt.live.kind };
+    setRun(r); setStatus(opt.live); setLog([]);
+    poll(r, 0, [], 0);
+  }, [opt]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { onResults?.(results); }, [results]); // eslint-disable-line react-hooks/exhaustive-deps -- the chat reads what is on the page
   useEffect(() => {
     let on = false;
@@ -133,27 +147,25 @@ export default function Train({ data, target, active, onResults, onAsk, onTraine
     });
   }
 
-  async function showCurves(r, key) {
-    try { setCurves({ key, data: await call(`/api/run/epochs?id=${data.id}&run=${r.id}&model=${key}`) }); } catch {}
-  }
-
-  function poll(r, misses = 0) {
+  // lines: the log read so far; each answer brings only the new ones
+  function poll(r, misses = 0, lines = [], wait = POLL_MS) {
     clearTimeout(timer.current);
     timer.current = setTimeout(async () => {
       try {
         const [s, res] = await Promise.all([
-          call(`/api/run?id=${data.id}&run=${r.id}`),
+          call(`/api/run?id=${data.id}&run=${r.id}&since=${lines.length}`),
           call(`/api/run/results?id=${data.id}&run=${r.id}`),
         ]);
-        setStatus(s);
+        if (gone.current) return;
+        const all = s.log?.length ? [...lines, ...s.log] : lines;
+        setStatus(s); setLog(all);
         if (r.kind === "estimate") setEstimates(res.estimates || {});
         else {
           setResults(res.models ? res : null);
           if (r.kind === "tune") setTuning(res.tuning || await call(`/api/run/tuning?id=${data.id}&run=${r.id}`));
-          const key = s.progress?.key;
-          if (key && opt?.models.find((m) => m.key === key)?.epochs) await showCurves(r, key);
         }
-        if (ACTIVE.includes(s.state)) poll(r);
+        if (gone.current) return;
+        if (ACTIVE.includes(s.state)) poll(r, 0, all);
         else if (r.kind !== "estimate") {
           setRefreshKey((k) => k + 1);
           if (s.state === "done") onTrained?.();
@@ -161,9 +173,10 @@ export default function Train({ data, target, active, onResults, onAsk, onTraine
         }
       } catch (e) {
         // one failed status read must not end the watch: retry a few times, then report
-        if (misses < POLL_RETRIES) poll(r, misses + 1); else setErr(e.message);
+        if (gone.current) return;
+        if (misses < POLL_RETRIES) poll(r, misses + 1, lines); else setErr(e.message);
       }
-    }, POLL_MS);
+    }, wait);
   }
 
   function body() {
@@ -175,7 +188,7 @@ export default function Train({ data, target, active, onResults, onAsk, onTraine
   }
 
   async function start(kind) {
-    setErr("");
+    setErr(""); setStarting(kind);
     try {
       let path = "/api/train", payload = body();
       if (kind === "estimate") path = "/api/train/estimate";
@@ -183,13 +196,15 @@ export default function Train({ data, target, active, onResults, onAsk, onTraine
         path = "/api/train/tune";
         payload = { ...payload, method: tune.method, n_trials: Number(tune.nTrials), space: tune.space, grid: tune.grid };
       }
-      const { run: id } = await call(path, payload);
+      const { run: id } = await showTask({ title: STARTING[kind] }, () => call(path, payload));
       const r = { id, kind };
-      setRun(r); setStatus({ state: "queued" }); setDetail(null);
+      setRun(r); setStatus({ state: "queued" }); setLog([]); setDetail(null);
+      setRefreshKey((k) => k + 1);   // the history lists the new run
+      setTimeout(() => document.getElementById("run-log")?.scrollIntoView({ behavior: "smooth", block: "nearest" }), 60);
       if (kind !== "estimate") setNotice(null);
-      if (kind === "estimate") setEstimates({}); else { setResults(null); setCurves(null); setTuning(null); }
+      if (kind === "estimate") setEstimates({}); else { setResults(null); setTuning(null); }
       poll(r);
-    } catch (e) { setErr(e.message); }
+    } catch (e) { setErr(e.message); } finally { setStarting(""); }
   }
 
   // Tick exactly these models, switch the search on and bring its settings into view.
@@ -226,13 +241,11 @@ export default function Train({ data, target, active, onResults, onAsk, onTraine
   const running = status && ACTIVE.includes(status.state);
   const toggle = (key) => { setTouched(true); setPicked((p) => (p.includes(key) ? p.filter((k) => k !== key) : [...p, key])); };
   const f = opt.facts;
-  const prog = status?.progress || {};
   const anyEpochs = picked.some((k) => opt.models.find((m) => m.key === k)?.epochs);
   const searchFits = picked.reduce((n, k) => {
     const sp = { ...(spaces[k]?.space || {}) };
     return n + (tune.method === "grid" ? gridCount(sp, tune.grid[k]) : Number(tune.nTrials) || 0) * Number(folds);
   }, 0);
-  const label = (key) => results?.models?.[key]?.label || opt.models.find((m) => m.key === key)?.label || key;
   const sweepable = (key) => {
     const m = opt.models.find((x) => x.key === key);
     return m ? m.params.filter((p) => spaces[key]?.space?.[p.name]) : [];
@@ -330,11 +343,12 @@ export default function Train({ data, target, active, onResults, onAsk, onTraine
 
       <div className="panel" style={{ padding: 16, marginBottom: 12 }}>
         {tuneOn
-          ? <button className="primary" disabled={running || !picked.length} onClick={() => start("tune")}>
-              Search + train ({searchFits.toLocaleString()} fits)</button>
-          : <button className="primary" disabled={running || (!picked.length && !ensembles.length)} onClick={() => start("train")}>Run training</button>}{" "}
-        <button className="ghost" disabled={running || !picked.length} onClick={() => start("estimate")}
-                title="Fits each ticked model (with its parameters) on 250 and 500 rows and projects the full run">Estimate time</button>{" "}
+          ? <button className="primary" disabled={running || !!starting || !picked.length} onClick={() => start("tune")}>
+              {starting === "tune" ? "Starting…" : `Search + train (${searchFits.toLocaleString()} fits)`}</button>
+          : <button className="primary" disabled={running || !!starting || (!picked.length && !ensembles.length)} onClick={() => start("train")}>
+              {starting === "train" ? "Starting…" : "Run training"}</button>}{" "}
+        <button className="ghost" disabled={running || !!starting || !picked.length} onClick={() => start("estimate")}
+                title="Fits each ticked model (with its parameters) on 250 and 500 rows and projects the full run">{starting === "estimate" ? "Starting…" : "Estimate time"}</button>{" "}
         {running && <button className="ghost" onClick={cancel}>Cancel</button>}{" "}
         <button className="ghost" disabled={running} onClick={load}>Refresh (after re-preprocessing)</button>
         {typeof Notification !== "undefined" && (
@@ -345,22 +359,11 @@ export default function Train({ data, target, active, onResults, onAsk, onTraine
             Notify me when it finishes{!window.isSecureContext && " (needs https)"}
           </label>
         )}
-        {status && (
-          <p className="note" style={{ marginTop: 8 }}>
-            {run?.kind === "estimate" ? "Estimate" : run?.kind === "tune" ? "Search + training" : "Training"}: {status.state}
-            {running && prog.step === "search" && ` · searching ${prog.model} (${prog.model_index}/${prog.models}) · trial ${prog.trial}/${prog.trials}`}
-            {running && prog.step !== "search" && prog.model && ` · ${prog.model} (${prog.model_index}/${prog.models})`}
-            {running && prog.fold && ` · fold ${prog.fold}/${prog.folds}`}
-            {running && prog.epoch && ` · epoch ${prog.epoch}/${prog.epochs}`}
-            {running && prog.eta_seconds != null && ` · ~${dur(prog.eta_seconds)} left`}
-            {status.error && ` · ${status.error}`}
-          </p>
-        )}
+        {status && <RunLog kind={run?.kind} status={status} lines={log} dsId={data.id} runId={run?.id} />}
       </div>
 
       {err && <div className="error">{err}</div>}
       {tuning && <TuneTrials tuning={tuning} metrics={opt.metrics} />}
-      {curves && <EpochChart data={curves.data} title={label(curves.key)} />}
       {results?.models && (
         <Results results={results} metrics={opt.metrics} done={!running} onAsk={onAsk}
                  onDetails={(key) => setDetail({ key, tab: "charts" })}
@@ -370,8 +373,9 @@ export default function Train({ data, target, active, onResults, onAsk, onTraine
       {detail && run && results?.models?.[detail.key] && modelWindow(detail.key)}
       <RunNotice notice={notice} onView={viewResults} onClose={() => setNotice(null)} />
 
-      <RunHistory dsId={data.id} metrics={opt.metrics} refreshKey={refreshKey}
-                  onOpen={(r) => { setRun({ id: r.run_id, kind: r.kind }); setStatus({ state: r.state }); setDetail(null); setCurves(null);
+      <RunHistory dsId={data.id} metrics={opt.metrics} refreshKey={refreshKey} busy={!!running}
+                  onOpen={(r) => { setRun({ id: r.run_id, kind: r.kind }); setStatus({ state: r.state }); setLog([]); setDetail(null);
+                                   call(`/api/run?id=${data.id}&run=${r.run_id}&since=0`).then((s) => { setStatus(s); setLog(s.log || []); }).catch(() => {});
                                    call(`/api/run/results?id=${data.id}&run=${r.run_id}`).then((res) => { setResults(res); setTuning(res.tuning || null); }).catch((e) => setErr(e.message)); }} />
       <ModelTester dsId={data.id} metrics={opt.metrics} refreshKey={refreshKey} />
     </section>

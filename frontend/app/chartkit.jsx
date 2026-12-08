@@ -127,13 +127,13 @@ function Legend({ items, x, y }) {
 
 // series: [{label, x: [], y: [], sd?: [], dashed?, color?}]
 export function LinePlot({ title, series, xLabel, yLabel, width = 600, height = 280, note, yDomain, xDomain, name, points = true,
-                          legendItems }) {
+                          legendItems, xTicks }) {
   const xs = series.flatMap((s) => s.x), ys = series.flatMap((s) => s.y.map((v, i) => [v, v - (s.sd?.[i] || 0), v + (s.sd?.[i] || 0)]).flat());
   const xd = xDomain || extent(xs), yd = yDomain || extent(ys);
   const a = axesFor({ width, height, xDomain: xd, yDomain: yd });
   return (
     <Figure title={title} width={width} height={height} note={note} name={name}>
-      <Axes a={a} width={width} height={height} xDomain={xd} yDomain={yd} xLabel={xLabel} yLabel={yLabel} />
+      <Axes a={a} width={width} height={height} xDomain={xd} yDomain={yd} xLabel={xLabel} yLabel={yLabel} xTicks={xTicks} />
       {series.map((s, k) => {
         const color = s.color || COLORS[k % COLORS.length];
         const pts = s.x.map((xv, i) => [xv, s.y[i]]).filter(([, yv]) => yv !== null && yv !== undefined && isFinite(yv));

@@ -4776,3 +4776,60 @@ button.ghost.notice-btn { margin-top: 10px; padding: 6px 12px; font-size: 13px; 
 .panel.lb-panel { overflow-x: auto; }
 .lb-wrap { scroll-margin-top: calc(var(--topbar-h) + 16px); }
 .mw-head, .mw-tabs { flex: none; } /* the body scrolls; header and tabs keep their height */
+
+/* Something is loading (activitybar.jsx): a bar for any wait, a card naming the long ones.
+   Top centre, so the card never covers the chat or the "training finished" notice. */
+.activity-bar { position: fixed; inset: 0 0 auto; z-index: 1300; height: 3px; overflow: hidden; pointer-events: none; }
+.activity-bar i { display: block; width: 35%; height: 100%; background: var(--accent-ink); animation: prep-slide 1.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .activity-bar i { width: 100%; animation: none; } }
+.activity-card {
+  position: fixed; top: calc(var(--topbar-h) + 12px); left: 50%; transform: translateX(-50%); z-index: 1300;
+  display: flex; align-items: flex-start; gap: 10px; width: max-content; max-width: min(460px, calc(100vw - 32px)); padding: 12px 16px;
+  border: 1px solid var(--border); border-radius: var(--r-md); background: var(--panel); color: var(--text); font-size: 14px;
+  line-height: 1.45; box-shadow: 0 12px 32px rgba(30, 24, 18, 0.16); pointer-events: none;
+}
+.activity-card > div { min-width: 0; overflow-wrap: anywhere; }
+.activity-card p { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
+.activity-card .mp-spin { margin-top: 3px; }
+.activity-card .prep-time { flex: none; margin-left: 8px; line-height: 20px; }
+.sample-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+/* The live panel of a training run (runpanel.jsx) */
+.run-log {
+  margin-top: 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--panel-subtle);
+  font-size: 14px; line-height: 1.45; scroll-margin: calc(var(--topbar-h) + 16px) 0 300px; /* room for the log that comes */
+}
+.run-log.is-live { border-color: var(--accent-line); }
+.run-log-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.run-log-head progress { flex: 1 1 120px; min-width: 80px; height: 8px; accent-color: var(--accent-ink); }
+.run-log-time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.run-log p { margin: 6px 0 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.run-log p.run-log-note { color: var(--warn); }
+/* column-reverse keeps the box at the newest line until the user scrolls up */
+.run-log-lines { display: flex; flex-direction: column-reverse; max-height: max(320px, 60vh); margin-top: 12px; padding-top: 8px; overflow-y: auto; border-top: 1px solid var(--border); font-size: 13px; }
+.run-log-lines [role="log"] > div { display: flex; gap: 12px; padding: 1px 0; overflow-wrap: anywhere; }
+.run-log-lines time { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+.run-log p.run-log-gpu { color: var(--muted); }
+.run-models { list-style: none; margin: 12px 0 0; padding: 0; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--panel); overflow: hidden; }
+.run-models li + li { border-top: 1px solid var(--border); }
+.run-models button {
+  display: grid; grid-template-columns: 10px minmax(120px, 1.4fr) 36px 84px minmax(80px, 1fr) 64px minmax(150px, 1.8fr); align-items: center; gap: 4px 12px;
+  width: 100%; padding: 8px 12px; border: 0; border-radius: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.run-models button:disabled { cursor: default; opacity: 1; }
+.run-models button.is-waiting { color: var(--muted); }
+.run-models button:hover:enabled, .run-models button[aria-pressed="true"] { background: var(--accent-soft); }
+.run-models i { width: 10px; height: 10px; border-radius: 50%; }
+.run-models b { font-weight: 600; overflow-wrap: anywhere; }
+.run-models progress { width: 100%; height: 8px; accent-color: var(--accent-ink); }
+.run-models-device, .run-models-time { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.run-models-text { font-size: 13px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.run-models .is-failed .run-models-state { color: var(--bad); }
+.run-models .is-done .run-models-state { color: var(--good); }
+.run-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 0 12px; align-items: start; margin-top: 4px; }
+.run-charts > * { min-width: 0; }
+@media (max-width: 760px) {
+  .run-models button { grid-template-columns: 10px 1fr auto auto; }
+  .run-models progress { grid-column: 2 / 4; }
+  .run-models-text { grid-column: 2 / -1; }
+}

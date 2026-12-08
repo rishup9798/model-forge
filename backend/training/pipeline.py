@@ -129,6 +129,8 @@ def fit_fold(pipe, row, fit, X, y, share, seed, task, on_epoch, check, classes=N
     copies (spec 2026-09-14). Other models fit on all rows."""
     X_val = y_val = None
     y = np.asarray(y)
+    phase = getattr(on_epoch, "phase", lambda *_: None)     # the live page: which part of the fit this is
+    phase("preparing", f"preparing {len(X):,} rows")
     if row["epochs"] and share > 0:
         idx = np.arange(len(X))
         try:
@@ -141,6 +143,8 @@ def fit_fold(pipe, row, fit, X, y, share, seed, task, on_epoch, check, classes=N
     steps, Xt, yt = fit_steps(pipe, X, y)
     if y_val is not None:
         X_val = transform_steps(steps, X_raw_val)
+    phase("training", f"training on {Xt.shape[0]:,} rows x {Xt.shape[1]:,} features"
+          + (" on the GPU" if row["device"] == "gpu" else ""))
     model, info = epochs.fit_model(row, clone(pipe.steps[-1][1]), Xt, yt, X_val, y_val, fit, on_epoch, check,
                                    classes)
     return Pipeline(steps + [("model", model)]), info

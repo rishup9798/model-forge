@@ -21,6 +21,7 @@ import DatasetUpload from "./upload";
 import DatasetPreview from "./preview";
 import Icon from "./icons";
 import { STEPS, StepFooter, StepHeader, StepRail, pipelineState, stepLabel } from "./workflow";
+import { task as showTask } from "./activity.js";
 import { API, call } from "./apiclient";
 import { AuthProvider, useAuth } from "./authcontext";
 import AuthModal from "./authmodal";
@@ -69,6 +70,8 @@ function StudioApp() {
   const [biblioId, setBiblioId] = useState(null);
   const [target, setTarget] = useState("");
   const [loading, setLoading] = useState(false);
+  const opening = useRef(null); // {id, ctl}: the project being opened, until it is open or another one is clicked
+  const [openingId, setOpeningId] = useState(null);
   const [error, setError] = useState("");
   const [result, setResult] = useState(null);
   // What the user has finished in the open project (drives Next and the sidebar track).
@@ -89,6 +92,7 @@ function StudioApp() {
   const lastAccount = useRef(null);
   useEffect(() => {
     if (isLoading) return;
+    if (!user) stopOpening();
     if (user && !signedIn.current) {
       if (lastAccount.current !== null && lastAccount.current !== user.id) {
         setResult(null); setProgress({}); setTarget(""); setTaskChoice("auto"); setFile(null);
@@ -147,6 +151,7 @@ function StudioApp() {
 
   async function analyze() {
     if (!file) return;
+    stopOpening();
     setLoading(true);
     setError("");
     try {
@@ -171,10 +176,12 @@ function StudioApp() {
 
   // a sample dataset bundled with scikit-learn, created on the server
   async function loadSample(key, task) {
+    stopOpening();
     setError("");
     setLoading(true);
     try {
-      const data = await call(`/api/samples/${key}`, {});
+      const title = limits?.samples?.find((s) => s.key === key)?.title || "the sample";
+      const data = await showTask({ title: `Loading ${title}…` }, () => call(`/api/samples/${key}`, {}));
       setResult(data);
       setProgress({});
       setTarget(data.suggested?.target || "");
@@ -188,12 +195,26 @@ function StudioApp() {
     }
   }
 
+  // The user moved on (another project, an upload, a sample, sign-out): a late answer must not pull them back.
+  function stopOpening() {
+    opening.current?.ctl.abort();
+    opening.current = null;
+    setOpeningId(null);
+  }
+
   // reopen a saved project where it was left: its current table + last target / task
   async function openProject(p) {
+    if (opening.current?.id === p.id) return;   // already on its way
+    stopOpening();
     setError("");
     if (p.kind === "bibliometric") { setBiblioId(p.id); switchTab("biblio"); return; }
+    const mine = { id: p.id, ctl: new AbortController() };
+    opening.current = mine;
+    setOpeningId(p.id);
     try {
-      const data = await call(`/api/projects/${p.id}`);
+      const data = await showTask({ title: `Opening ${p.title}…`, note: "Large datasets can take longer the first time." },
+                                  () => call(`/api/projects/${p.id}`, undefined, undefined, mine.ctl.signal));
+      if (opening.current !== mine) return;
       setResult(data);
       setTarget(data.restore?.target || "");
       setTaskChoice(data.restore?.task || "auto");
@@ -203,12 +224,16 @@ function StudioApp() {
         : { preview: true });
       switchTab(data.restore ? (p.runs > 0 ? "training" : "preprocessing") : "insights");
     } catch (e) {
+      if (opening.current !== mine) return;
       setError(e.message);
       switchTab("upload");
+    } finally {
+      if (opening.current === mine) { opening.current = null; setOpeningId(null); }
     }
   }
 
   function reset() {
+    stopOpening();
     setFile(null);
     setResult(null);
     setProgress({});
@@ -397,12 +422,14 @@ function StudioApp() {
                                    total: STEPS.length, next: stepLabel(nextStep, task) }}
               onContinue={() => switchTab(nextStep.key)}
               onOpen={openProject}
+              opening={openingId}
+              loading={loading}
               onNew={() => switchTab("upload")}
               onSample={loadSample}
               onGo={switchTab}
             />
           ) : activeTab === "projects" ? (
-            <Projects onOpen={openProject} />
+            <Projects onOpen={openProject} opening={openingId} />
           ) : activeTab === "biblio" ? (
             <Bibliometrics id={biblioId} onOpened={(r) => setBiblioId(r?.id || null)} />
           ) : activeTab === "admin" && user?.role === "admin" ? (

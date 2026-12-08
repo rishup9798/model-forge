@@ -57,4 +57,44 @@ r = jobs.start(ds, lambda job: job.progress(step=1), {"kind": "demo"}, time_limi
 jobs.wait(r)
 assert T.run_status(ds, r)["state"] == "done" and T.list_runs(ds)[0]["run_id"] == r
 assert T.cancel_run({"id": ds, "run": r}) == {"cancelled": False}   # already finished
+# reopening reuses the saved analysis and answers exactly what a fresh analysis answers
+import numpy as np  # noqa: E402
+from fastapi.encoders import jsonable_encoder  # noqa: E402
+from api import common, projects  # noqa: E402
+ran, real = [], common.profile_dataset
+common.profile_dataset = lambda d: ran.append(1) or real(d)
+
+
+def opened(i):
+    return common.SafeJSONResponse(jsonable_encoder(projects.reopen(i))).body
+
+
+def same_as_fresh(i):
+    saved = opened(i)
+    (store.ROOT / i / "cache" / "page.json").unlink()
+    assert opened(i) == saved, "the saved analysis differs from a fresh one"
+
+
+odd = store.create(pd.DataFrame({"when": pd.to_datetime(["2024-01-01", None, "2024-03-05"]), "empty": [None] * 3,
+                                 "x": [1.5, np.inf, np.nan], "नाम": ["अ", "b", None], 7: [1, 2, 3]}), "odd.csv")
+one = store.create(pd.DataFrame({"a": [1]}), "one.csv")
+for i in (ds, odd, one):
+    opened(i)
+    ran.clear()
+    opened(i)
+    assert ran == [], "a second open must not analyse again"
+    same_as_fresh(i)
+D.do_clean({"id": ds, "ops": [{"op": "drop_column", "column": "age"}]})
+assert b'"age"' not in opened(ds)                          # cleaned: the new table, not the old analysis
+same_as_fresh(ds)
+D.reset_clean({"id": ds})
+assert b'"age"' in opened(ds)                              # reset: the original again
+projects.rename(ds, title="New name", ethics="approved")
+assert b'"New name"' in opened(ds) and b'"approved"' in opened(ds)   # never part of the saved copy
+ran.clear()
+common._CODE = "changed"                                   # our code or a package changed
+opened(ds)
+assert ran == [1]
+common.profile_dataset = real
+
 print("groundwork check passed")
